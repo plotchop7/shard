@@ -1089,8 +1089,14 @@
     cacheDom();
     bindEvents();
 
-    await Shard.Bridge.init();
-    await Shard.Store.init();
+    try {
+      await Shard.Bridge.init();
+      await Shard.Store.init();
+    } catch (err) {
+      console.error('[Shard] Init error:', err);
+      dom.dockArtist.textContent = 'Ошибка БД: ' + (err && err.message ? err.message : err);
+    }
+
     Shard.Audio.init();
 
     if (Shard.Bridge.env.isNative) {
