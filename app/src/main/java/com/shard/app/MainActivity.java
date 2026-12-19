@@ -1,4 +1,4 @@
-package com.shard.app;
+ package com.shard.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
@@ -713,15 +713,8 @@ public class MainActivity extends Activity {
             }
 
             String path = uri.getPath();
-            if (path == null || path.equals("/") || path.equals("/index.html")) {
-                try {
-                    InputStream is = getAssets().open("index.html");
-                    Map<String, String> headers = new HashMap<>();
-                    headers.put("Cache-Control", "no-store");
-                    return new WebResourceResponse("text/html", "UTF-8", 200, "OK", headers, is);
-                } catch (Exception e) {
-                    return notFoundResponse();
-                }
+            if (path == null || path.equals("/")) {
+                path = "/index.html";
             }
 
             if (path.startsWith("/art/")) {
@@ -733,7 +726,27 @@ public class MainActivity extends Activity {
                 }
             }
 
-            return notFoundResponse();
+            String assetPath = path.startsWith("/") ? path.substring(1) : path;
+            if (assetPath.contains("..")) {
+                return notFoundResponse();
+            }
+
+            try {
+                InputStream is = getAssets().open(assetPath);
+                String mime = "application/octet-stream";
+                if (assetPath.endsWith(".html")) mime = "text/html";
+                else if (assetPath.endsWith(".css")) mime = "text/css";
+                else if (assetPath.endsWith(".js")) mime = "application/javascript";
+                else if (assetPath.endsWith(".json")) mime = "application/json";
+                else if (assetPath.endsWith(".svg")) mime = "image/svg+xml";
+                else if (assetPath.endsWith(".png")) mime = "image/png";
+
+                Map<String, String> headers = new HashMap<>();
+                headers.put("Cache-Control", "no-store");
+                return new WebResourceResponse(mime, "UTF-8", 200, "OK", headers, is);
+            } catch (Exception e) {
+                return notFoundResponse();
+            }
         }
     }
 
