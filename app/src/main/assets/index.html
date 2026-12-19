@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <title>shard</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- Временный экран диагностики (исчезнет сам, когда плеер запустится) -->
+  <pre id="boot-debug" style="position:fixed;inset:0;z-index:9999;margin:0;padding:16px;background:#000;color:#fff;font:12px/1.4 monospace;white-space:pre-wrap;overflow:auto;">SHARD BOOTING...</pre>
+  <script>
+    (function () {
+      var box = document.getElementById('boot-debug');
+      function log(msg) {
+        if (box) box.textContent += '\n' + msg;
+      }
+      window.addEventListener('error', function (e) {
+        log('ERR: ' + (e.message || e) + ' @ ' + (e.filename || '') + ':' + (e.lineno || ''));
+      });
+      window.addEventListener('unhandledrejection', function (e) {
+        log('PROMISE ERR: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
+      });
+
+      var watch = setInterval(function () {
+        var gate = document.getElementById('env-gate');
+        var shell = document.getElementById('app-shell');
+        if ((gate && !gate.hidden) || (shell && !shell.hidden)) {
+          clearInterval(watch);
+          if (box) box.remove();
+        }
+      }, 200);
+
+      setTimeout(function () {
+        if (!document.getElementById('boot-debug')) return;
+        var s = window.Shard || {};
+        log('--- STATUS (2.5s) ---');
+        log('URL: ' + location.href);
+        log('ShardNative: ' + Boolean(window.ShardNative));
+        log('Modules: Bridge=' + Boolean(s.Bridge) + ' Store=' + Boolean(s.Store) + ' Net=' + Boolean(s.Net) + ' Audio=' + Boolean(s.Audio));
+        log('readyState: ' + document.readyState);
+      }, 2500);
+    })();
+  </script>
+
+  <!-- Стартовый экран (показывается только в режиме теста / Acode) -->
+  <section id="env-gate" class="screen screen--gate" hidden>
+    <div class="gate-box">
+      <div class="gate-brand">SHARD</div>
+      <div class="gate-sub">CORE FOUNDATION // v0.2</div>
+
+      <div class="gate-info" id="gate-info">
+        <div class="info-row"><span>Среда</span><strong id="gate-runtime">...</strong></div>
+        <div class="info-row"><span>IndexedDB</span><strong id="gate-idb">...</strong></div>
+        <div class="info-row"><span>Треков в базе</span><strong id="gate-tracks">0</strong></div>
+        <div class="info-row"><span>Плейлистов / Комбо</span><strong id="gate-groups">0 / 0</strong></div>
+      </div>
+
+      <div class="gate-actions">
+        <button id="btn-enter-test" class="btn btn--primary">Продолжить в режиме теста</button>
+        <button id="btn-nuke-cache" class="btn btn--danger">Очистить базу и состояние</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Основной каркас плеера (100dvh, без перекрывающих окон) -->
+  <div id="app-shell" class="screen screen--app" hidden>
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand-wrap">
+          <span class="brand-name">SHARD</span>
+          <span id="env-badge" class="badge">TEST</span>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-search" class="icon-btn" title="Поиск и загрузка" aria-label="Поиск">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="16.65" y1="16.65" x2="21" y2="21"></line>
+            </svg>
+          </button>
+          <input id="file-input" type="file" accept="audio/*" multiple hidden>
+        </div>
+      </div>
+
+      <nav class="tabs" id="nav-tabs">
+        <button class="tab is-active" data-tab="tracks">Треки</button>
+        <button class="tab" data-tab="playlists">Плейлисты</button>
+        <button class="tab" data-tab="combos">Комбо</button>
+        <button class="tab" data-tab="queue">Очередь</button>
+      </nav>
+    </header>
+
+    <main id="view-container" class="workspace"></main>
+
+    <!-- Компактная полоса фоновой загрузки -->
+    <div id="dl-bar" class="dl-bar" hidden>
+      <div class="dl-bar-main">
+        <div id="dl-status" class="dl-status">Загрузка...</div>
+        <div class="dl-actions">
+          <button id="btn-dl-toggle" class="btn btn--sm">II</button>
+          <button id="btn-dl-cancel" class="btn btn--sm btn--danger">×</button>
+        </div>
+      </div>
+      <div class="dl-progress-track">
+        <div id="dl-progress-fill" class="dl-progress-fill"></div>
+      </div>
+    </div>
+
+    <footer id="player-dock" class="dock">
+      <div class="dock-meta">
+        <div id="dock-title" class="dock-title">Ничего не играет</div>
+        <div id="dock-artist" class="dock-artist">Открой лупу сверху или добавь файлы</div>
+      </div>
+
+      <div class="dock-seek">
+        <span id="time-cur" class="time-label">0:00</span>
+        <input id="seek-bar" class="seek-bar" type="range" min="0" max="1000" value="0" step="1">
+        <span id="time-dur" class="time-label">0:00</span>
+      </div>
+
+      <div class="dock-controls">
+        <button id="btn-shuffle" class="ctrl-btn" title="Перемешать">SHF</button>
+        <button id="btn-prev" class="ctrl-btn" title="Назад">PREV</button>
+        <button id="btn-play" class="ctrl-btn ctrl-btn--main" title="Старт/Пауза">PLAY</button>
+        <button id="btn-next" class="ctrl-btn" title="Вперёд">NEXT</button>
+        <button id="btn-repeat" class="ctrl-btn" title="Повтор">REP:OFF</button>
+      </div>
+    </footer>
+  </div>
+
+  <script defer src="js/bridge.js"></script>
+  <script defer src="js/store.js"></script>
+  <script defer src="js/net.js"></script>
+  <script defer src="js/audio.js"></script>
+  <script defer src="js/app.js"></script>
+</body>
+</html>
