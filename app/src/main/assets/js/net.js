@@ -3,7 +3,7 @@
 
   const Shard = (global.Shard = global.Shard || {});
 
-  // Пул зеркал Piped API (живое ставим первым)
+  // Пул зеркал Piped API
   const DEFAULT_MIRRORS = [
     'https://api.piped.private.coffee',
     'https://pipedapi.kavin.rocks',
@@ -13,7 +13,7 @@
     'https://pipedapi.r4fo.com'
   ];
 
-  // Резерв на случай, если Piped отдаёт поиск, но режет скачивание потоков
+  // Резервный канал через Invidious
   const INVIDIOUS_MIRRORS = [
     'https://inv.nadeko.net',
     'https://yewtu.be',
@@ -22,6 +22,7 @@
   ];
 
   let activeMirror = DEFAULT_MIRRORS[0];
+  const mirrorCooldown = new Map(); // host -> timestamp
   const listeners = new Set();
 
   const dl = {
@@ -54,6 +55,36 @@
       .trim() || 'Неизвестный исполнитель';
   }
 
+  function hostOf(url) {
+    try {
+      return new URL(url).hostname.replace(/^(www\.|api\.|pipedapi\.)/, '');
+    } catch (_) {
+      return String(url || '').replace(/^https?:\/\//, '').split('/')[0];
+    }
+  }
+
+  function orderByHealth(list) {
+    const now = Date.now();
+    const fresh = [];
+    const cooled = [];
+    list.forEach((base) => {
+      if ((mirrorCooldown.get(base) || 0) > now) cooled.push(base);
+      else fresh.push(base);
+    });
+    return [...fresh, ...cooled];
+  }
+
+  function markMirrorFailed(base) {
+    mirrorCooldown.set(base, Date.now() + 90000);
+  }
+
+  function pickBestError(errs) {
+    if (!errs.length) return 'Не удалось скачать аудиопоток';
+    // Сначала показываем реальный ответ сервера, а не таймаут
+    const real = errs.find((e) => !/таймаут|timeout|504|abort/i.test(e.msg));
+    return (real || errs[0]).text;
+  }
+
   function extractVideoId(urlOrId) {
     const s = String(urlOrId || '');
     const m = s.match(/[?&]v=([A-Za-z0-9_-]{11})/) || s.match(/^([A-Za-z0-9_-]{11})$/);
@@ -80,27 +111,30 @@
     DEFAULT_MIRRORS.forEach((m) => {
       if (!list.includes(m)) list.push(m);
     });
-    return list;
+    return orderByHealth(list);
   }
 
   async function apiGet(path) {
     const mirrors = getMirrorCandidates();
-    let lastErr = null;
+    const errs = [];
 
     for (const base of mirrors) {
       try {
-        const data = await Shard.Bridge.httpGetJson(`${base}${path}`, 10000);
+        const data = await Shard.Bridge.httpGetJson(`${base}${path}`, 16000);
         if (data && data.error) {
           throw new Error(data.message || data.error);
         }
+        mirrorCooldown.delete(base);
         activeMirror = base;
         return data;
       } catch (err) {
-        lastErr = err;
+        markMirrorFailed(base);
+        const msg = err && err.message ? err.message : 'Ошибка';
+        errs.push({ msg, text: `${hostOf(base)}: ${msg}` });
       }
     }
 
-    throw new Error(lastErr ? `Зеркала недоступны (${lastErr.message})` : 'Зеркала API не отвечают');
+    throw new Error(`Зеркала недоступны (${pickBestError(errs)})`);
   }
 
   function rankAudioStreams(streams) {
@@ -111,17 +145,17 @@
     const others = list
       .filter((s) => !m4a.includes(s))
       .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    return [...m4a, ...others].slice(0, 3);
+    return [...m4a, ...others].slice(0, 2);
   }
 
   async function downloadRemoteAudio(remoteId) {
-    let lastErr = null;
+    const errs = [];
 
     // 1. Пробуем зеркала Piped
     const mirrors = getMirrorCandidates();
     for (const base of mirrors) {
       try {
-        const info = await Shard.Bridge.httpGetJson(`${base}/streams/${encodeURIComponent(remoteId)}`, 11000);
+        const info = await Shard.Bridge.httpGetJson(`${base}/streams/${encodeURIComponent(remoteId)}`, 16000);
         if (!info || info.error) {
           throw new Error(info?.message || info?.error || 'Пустой ответ');
         }
@@ -132,7 +166,8 @@
 
         for (const st of candidates) {
           try {
-            const blob = await Shard.Bridge.httpDownloadBlob(st.url, st.mimeType || 'audio/mp4');
+            const blob = await Shard.Bridge.httpDownloadBlob(st.url, st.mimeType || 'audio/mp4', 90000);
+            mirrorCooldown.delete(base);
             activeMirror = base;
             return {
               blob,
@@ -144,24 +179,32 @@
               mime: blob.type || st.mimeType || 'audio/mp4'
             };
           } catch (dlErr) {
-            lastErr = dlErr;
+            const msg = dlErr && dlErr.message ? dlErr.message : 'Сбой потока';
+            errs.push({ msg, text: `${hostOf(base)} audio: ${msg}` });
           }
         }
+        markMirrorFailed(base);
       } catch (err) {
-        lastErr = err;
+        markMirrorFailed(base);
+        const msg = err && err.message ? err.message : 'Ошибка';
+        errs.push({ msg, text: `${hostOf(base)}: ${msg}` });
       }
     }
 
     // 2. Резервный канал через Invidious
-    for (const inv of INVIDIOUS_MIRRORS) {
+    const invList = orderByHealth(INVIDIOUS_MIRRORS);
+    for (const inv of invList) {
       try {
-        const info = await Shard.Bridge.httpGetJson(`${inv}/api/v1/videos/${encodeURIComponent(remoteId)}`, 11000);
+        const info = await Shard.Bridge.httpGetJson(`${inv}/api/v1/videos/${encodeURIComponent(remoteId)}`, 16000);
         const formats = (info?.adaptiveFormats || [])
           .filter((f) => String(f.type || '').startsWith('audio/') && f.url)
           .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
 
         const m4a = formats.filter((f) => String(f.type || '').includes('mp4'));
         const ordered = [...m4a, ...formats.filter((f) => !m4a.includes(f))].slice(0, 2);
+        if (!ordered.length) {
+          throw new Error('Нет аудиоформатов');
+        }
 
         for (const fmt of ordered) {
           const urls = [fmt.url];
@@ -171,7 +214,8 @@
           for (const u of urls) {
             try {
               const mime = String(fmt.type || 'audio/mp4').split(';')[0];
-              const blob = await Shard.Bridge.httpDownloadBlob(u, mime);
+              const blob = await Shard.Bridge.httpDownloadBlob(u, mime, 90000);
+              mirrorCooldown.delete(inv);
               return {
                 blob,
                 meta: {
@@ -182,16 +226,21 @@
                 mime: blob.type || mime
               };
             } catch (dlErr) {
-              lastErr = dlErr;
+              const msg = dlErr && dlErr.message ? dlErr.message : 'Сбой потока';
+              errs.push({ msg, text: `${hostOf(inv)} audio: ${msg}` });
             }
           }
         }
+        markMirrorFailed(inv);
       } catch (err) {
-        lastErr = err;
+        markMirrorFailed(inv);
+        const msg = err && err.message ? err.message : 'Ошибка';
+        errs.push({ msg, text: `${hostOf(inv)}: ${msg}` });
       }
     }
 
-    throw lastErr || new Error('Не удалось скачать аудиопоток');
+    global.__shardLastDlErrors = errs;
+    throw new Error(pickBestError(errs));
   }
 
   function mapSearchItems(items, kind) {
@@ -344,7 +393,7 @@
       dl.paused = false;
       dl.waitingWifi = false;
       dl.note = failCount > 0
-        ? `Ошибок: ${failCount}${doneCount ? `, скачано: ${doneCount}` : ''} (${errText})`
+        ? `Ошибок: ${failCount}${doneCount ? `, ок: ${doneCount}` : ''} (${errText})`
         : '';
     }
     emit();
@@ -439,7 +488,7 @@
       }
       const base = ctx.mirror || activeMirror;
       const url = `${base}/nextpage/search?nextpage=${encodeURIComponent(ctx.nextpage)}&q=${encodeURIComponent(ctx.query)}&filter=${encodeURIComponent(ctx.filter)}`;
-      const data = await Shard.Bridge.httpGetJson(url, 10000);
+      const data = await Shard.Bridge.httpGetJson(url, 16000);
       if (data && data.error) {
         throw new Error(data.message || data.error);
       }
