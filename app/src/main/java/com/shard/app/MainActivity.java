@@ -1,4 +1,4 @@
- package com.shard.app;
+package com.shard.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
@@ -48,6 +48,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -700,6 +702,89 @@ public class MainActivity extends Activity {
         return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(bytes));
     }
 
+    private WebResourceResponse handleProxyRequest(Uri uri) {
+        String targetUrl = uri.getQueryParameter("url");
+        if (targetUrl == null || (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://"))) {
+            return proxyErrorResponse(400, "Bad proxy URL");
+        }
+
+        HttpURLConnection conn = null;
+        try {
+            String currentUrl = targetUrl;
+            for (int i = 0; i < 6; i++) {
+                URL url = new URL(currentUrl);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(12000);
+                conn.setReadTimeout(35000);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36");
+                conn.setRequestProperty("Accept", "*/*");
+
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (location == null || location.isEmpty()) break;
+                    currentUrl = new URL(url, location).toString();
+                    continue;
+                }
+                break;
+            }
+
+            if (conn == null) {
+                return proxyErrorResponse(502, "No connection");
+            }
+
+            int status = conn.getResponseCode();
+            String reason = conn.getResponseMessage();
+            if (reason == null || reason.trim().isEmpty()) {
+                reason = (status >= 200 && status < 300) ? "OK" : "Error";
+            }
+
+            String ct = conn.getContentType();
+            String mime = "application/octet-stream";
+            String encoding = null;
+            if (ct != null && !ct.isEmpty()) {
+                String[] parts = ct.split(";");
+                if (parts.length > 0 && !parts[0].trim().isEmpty()) {
+                    mime = parts[0].trim();
+                }
+                for (int i = 1; i < parts.length; i++) {
+                    String part = parts[i].trim();
+                    if (part.toLowerCase().startsWith("charset=")) {
+                        encoding = part.substring(8).trim();
+                    }
+                }
+            }
+
+            InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            if (stream == null) {
+                stream = new ByteArrayInputStream(new byte[0]);
+            }
+
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Access-Control-Allow-Origin", "*");
+            headers.put("Cache-Control", "no-store");
+
+            return new WebResourceResponse(mime, encoding, status, reason, headers, stream);
+        } catch (Exception e) {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            return proxyErrorResponse(502, msg);
+        }
+    }
+
+    private WebResourceResponse proxyErrorResponse(int code, String message) {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Access-Control-Allow-Origin", "*");
+        headers.put("Cache-Control", "no-store");
+        byte[] body = (message != null ? message : "Proxy error").getBytes(StandardCharsets.UTF_8);
+        return new WebResourceResponse("text/plain", "UTF-8", code, "Error", headers, new ByteArrayInputStream(body));
+    }
+
     private WebResourceResponse notFoundResponse() {
         return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null, new ByteArrayInputStream(new byte[0]));
     }
@@ -715,6 +800,10 @@ public class MainActivity extends Activity {
             String path = uri.getPath();
             if (path == null || path.equals("/")) {
                 path = "/index.html";
+            }
+
+            if (path.equals("/proxy")) {
+                return handleProxyRequest(uri);
             }
 
             if (path.startsWith("/art/")) {
