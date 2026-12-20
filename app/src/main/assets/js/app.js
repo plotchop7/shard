@@ -448,6 +448,11 @@
       ? Shard.Net.getActiveMirror().replace(/^https?:\/\//, '')
       : 'net.js не загружен';
 
+    const ytLogged = Shard.Bridge.isYtLoggedIn();
+    const ytAuthBtn = Shard.Bridge.env.runtime === 'android-bridge'
+      ? `<button type="button" class="mirror-pill" data-action="yt-auth" style="${ytLogged ? 'color:#fff;border-color:#fff;' : ''}">${ytLogged ? 'YT: OK ×' : 'Вход YT'}</button>`
+      : '';
+
     const mirrorFormHtml = ui.showMirrorForm
       ? `
         <form class="inline-row" id="form-mirror">
@@ -535,6 +540,7 @@
             <input type="checkbox" id="chk-wifi-only" ${wifiChecked}>
             <span>Только Wi-Fi</span>
           </label>
+          ${ytAuthBtn}
           <button type="button" class="mirror-pill" data-action="toggle-mirror" title="Сменить зеркало API">API: ${escapeHtml(mirrorHost)}</button>
         </div>
       </form>
@@ -829,6 +835,12 @@
       showRuntimeError(r && r.message ? r.message : String(r));
     });
 
+    global.onShardYtAuthChanged = () => {
+      if (!dom.shell.hidden && ui.searchOpen) {
+        renderActiveTab();
+      }
+    };
+
     dom.btnEnterTest.addEventListener('click', enterPlayer);
 
     dom.btnNukeCache.addEventListener('click', async () => {
@@ -875,7 +887,13 @@
       const action = el.dataset.action;
       const st = Shard.Store.getState();
 
-      if (action === 'tracks-mode') {
+      if (action === 'yt-auth') {
+        if (Shard.Bridge.isYtLoggedIn()) {
+          Shard.Bridge.logoutYt();
+        } else {
+          Shard.Bridge.openYtLogin();
+        }
+      } else if (action === 'tracks-mode') {
         ui.tracksMode = el.dataset.mode;
         ui.libArtist = null;
         ui.libAlbumKey = null;
