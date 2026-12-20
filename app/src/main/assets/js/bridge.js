@@ -251,6 +251,25 @@
     computeFileHash,
     sanitizePathPart,
 
+    isYtLoggedIn() {
+      if (global.ShardNative && typeof global.ShardNative.isYtLoggedIn === 'function') {
+        try { return Boolean(global.ShardNative.isYtLoggedIn()); } catch (_) {}
+      }
+      return false;
+    },
+
+    openYtLogin() {
+      if (global.ShardNative && typeof global.ShardNative.openYtLogin === 'function') {
+        global.ShardNative.openYtLogin();
+      }
+    },
+
+    logoutYt() {
+      if (global.ShardNative && typeof global.ShardNative.logoutYt === 'function') {
+        global.ShardNative.logoutYt();
+      }
+    },
+
     isWifiReady() {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
       const conn = navigator && (navigator.connection || navigator.mozConnection || navigator.webkitConnection);
@@ -260,10 +279,9 @@
       return true;
     },
 
-    // Прямой вызов InnerTube через MainActivity.java (/ytinfo)
     async fetchDirectYtInfo(videoId) {
       if (!isLocalAndroidHost()) return null;
-      const { ctrl, timer } = makeAbortController(22000, 'Таймаут YouTube');
+      const { ctrl, timer } = makeAbortController(32000, 'Таймаут YouTube');
       try {
         const res = await fetch(`${global.location.origin}/ytinfo?id=${encodeURIComponent(videoId)}`, {
           signal: ctrl ? ctrl.signal : undefined
