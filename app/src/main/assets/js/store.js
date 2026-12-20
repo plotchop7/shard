@@ -3,11 +3,15 @@
 
   const Shard = (global.Shard = global.Shard || {});
 
-  const SCHEMA_VERSION = 1;
+  const SCHEMA_VERSION = 2;
 
   function createEmptyState() {
     return {
       schemaVersion: SCHEMA_VERSION,
+      settings: {
+        wifiOnly: true,
+        customApi: ''
+      },
       tracks: {},       // { [id]: trackObj }
       trackOrder: [],   // [id, ...]
       playlists: {},    // { [id]: { id, name, trackIds: [], createdAt } }
@@ -17,10 +21,10 @@
         originalQueue: [],
         currentIndex: -1,
         currentTrackId: null,
-        sourceType: 'all', // 'all' | 'playlist' | 'combo' | 'custom'
+        sourceType: 'all',
         sourceId: null,
         shuffle: false,
-        repeat: 'off',     // 'off' | 'all' | 'one'
+        repeat: 'off',
         position: 0
       }
     };
@@ -39,6 +43,18 @@
       copy[j] = tmp;
     }
     return copy;
+  }
+
+  function normalizeTrack(t) {
+    return {
+      ...t,
+      title: String(t.title || 'Без названия').trim(),
+      artist: String(t.artist || 'Неизвестный исполнитель').trim(),
+      album: String(t.album || 'Без альбома').trim(),
+      trackNumber: Number.isFinite(Number(t.trackNumber)) ? Number(t.trackNumber) : 0,
+      remoteId: t.remoteId || null,
+      folderPath: t.folderPath || ''
+    };
   }
 
   let state = createEmptyState();
@@ -77,10 +93,21 @@
     const base = createEmptyState();
     if (!saved || typeof saved !== 'object') return base;
 
+    const rawTracks = saved.tracks && typeof saved.tracks === 'object' ? saved.tracks : {};
+    const tracks = {};
+    Object.keys(rawTracks).forEach((id) => {
+      if (rawTracks[id]) tracks[id] = normalizeTrack(rawTracks[id]);
+    });
+
     const merged = {
       ...base,
       ...saved,
-      tracks: saved.tracks && typeof saved.tracks === 'object' ? saved.tracks : {},
+      schemaVersion: SCHEMA_VERSION,
+      settings: {
+        ...base.settings,
+        ...(saved.settings || {})
+      },
+      tracks,
       trackOrder: Array.isArray(saved.trackOrder) ? saved.trackOrder : [],
       playlists: saved.playlists && typeof saved.playlists === 'object' ? saved.playlists : {},
       combinations: saved.combinations && typeof saved.combinations === 'object' ? saved.combinations : {},
@@ -90,7 +117,6 @@
       }
     };
 
-    // Чистим битые ссылки на удалённые треки
     merged.trackOrder = merged.trackOrder.filter((id) => Boolean(merged.tracks[id]));
     merged.playback.queue = (merged.playback.queue || []).filter((id) => Boolean(merged.tracks[id]));
     merged.playback.originalQueue = (merged.playback.originalQueue || []).filter((id) => Boolean(merged.tracks[id]));
@@ -109,7 +135,6 @@
       const saved = await Shard.Bridge.loadState();
       state = sanitizeLoadedState(saved);
 
-      // Страховка автосейва при сворачивании вкладки/приложения
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'hidden') scheduleSave(true);
       });
@@ -133,11 +158,25 @@
       emit('reset');
     },
 
-    // --- ТРЕКИ ---
+    // --- НАСТРОЙКИ ---
+    setSetting(key, value) {
+      state.settings[key] = value;
+      scheduleSave(true);
+      emit('settings');
+    },
+
+    // --- ТРЕКИ И ИЕРАРХИЯ ---
+    hasRemoteTrack(remoteId) {
+      if (!remoteId) return false;
+      if (state.tracks[`yt_${remoteId}`]) return true;
+      return state.trackOrder.some((id) => state.tracks[id]?.remoteId === remoteId);
+    },
+
     addTracks(trackList) {
       let addedCount = 0;
-      for (const t of trackList) {
-        if (!t || !t.id) continue;
+      for (const raw of trackList) {
+        if (!raw || !raw.id) continue;
+        const t = normalizeTrack(raw);
         const exists = Boolean(state.tracks[t.id]);
         state.tracks[t.id] = {
           ...(state.tracks[t.id] || {}),
@@ -164,17 +203,16 @@
     },
 
     async removeTrack(trackId) {
-      if (!state.tracks[trackId]) return;
+      const target = state.tracks[trackId];
+      if (!target) return;
 
       delete state.tracks[trackId];
       state.trackOrder = state.trackOrder.filter((id) => id !== trackId);
 
-      // Удаляем из всех плейлистов
       Object.values(state.playlists).forEach((pl) => {
         pl.trackIds = pl.trackIds.filter((id) => id !== trackId);
       });
 
-      // Аккуратно правим очередь
       const pb = state.playback;
       const wasCurrent = pb.currentTrackId === trackId;
       pb.originalQueue = pb.originalQueue.filter((id) => id !== trackId);
@@ -199,12 +237,65 @@
         pb.currentTrackId = newQueue[pb.currentIndex] || null;
       }
 
-      if (!Shard.Bridge.env.isNative) {
-        await Shard.Bridge.deleteFile(trackId).catch(() => {});
-      }
+      await Shard.Bridge.deleteAudioAsset(target);
 
       scheduleSave(true);
       emit(wasCurrent ? 'playback:stopped' : 'tracks');
+    },
+
+    // Дерево авторов
+    getArtistsIndex() {
+      const map = new Map();
+      for (const id of state.trackOrder) {
+        const t = state.tracks[id];
+        if (!t) continue;
+        const key = t.artist || 'Неизвестный исполнитель';
+        if (!map.has(key)) {
+          map.set(key, { artist: key, albums: new Set(), trackIds: [] });
+        }
+        const entry = map.get(key);
+        entry.albums.add(t.album || 'Без альбома');
+        entry.trackIds.push(id);
+      }
+      return Array.from(map.values())
+        .map((e) => ({
+          artist: e.artist,
+          albumCount: e.albums.size,
+          trackIds: e.trackIds
+        }))
+        .sort((a, b) => a.artist.localeCompare(b.artist, 'ru'));
+    },
+
+    // Дерево альбомов (всех или конкретного автора)
+    getAlbumsIndex(filterArtist = null) {
+      const map = new Map();
+      for (const id of state.trackOrder) {
+        const t = state.tracks[id];
+        if (!t) continue;
+        if (filterArtist && t.artist !== filterArtist) continue;
+
+        const artist = t.artist || 'Неизвестный исполнитель';
+        const album = t.album || 'Без альбома';
+        const key = `${artist}::${album}`;
+        if (!map.has(key)) {
+          map.set(key, { key, artist, album, trackIds: [] });
+        }
+        map.get(key).trackIds.push(id);
+      }
+
+      const list = Array.from(map.values());
+      list.forEach((alb) => {
+        alb.trackIds.sort((aId, bId) => {
+          const a = state.tracks[aId];
+          const b = state.tracks[bId];
+          const na = a.trackNumber || 9999;
+          const nb = b.trackNumber || 9999;
+          if (na !== nb) return na - nb;
+          return a.title.localeCompare(b.title, 'ru');
+        });
+      });
+
+      return list.sort((a, b) => a.album.localeCompare(b.album, 'ru'));
     },
 
     // --- ПЛЕЙЛИСТЫ ---
@@ -228,7 +319,6 @@
       if (!state.playlists[plId]) return;
       delete state.playlists[plId];
 
-      // Чистим ссылки в комбинациях
       Object.values(state.combinations).forEach((combo) => {
         combo.playlistIds = combo.playlistIds.filter((id) => id !== plId);
       });
@@ -281,7 +371,6 @@
       emit('combos');
     },
 
-    // Динамическая сборка уникальных треков из всех плейлистов комбинации
     getCombinationTrackIds(comboId) {
       const combo = state.combinations[comboId];
       if (!combo) return [];
