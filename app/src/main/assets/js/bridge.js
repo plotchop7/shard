@@ -200,11 +200,36 @@
     return null;
   }
 
-  function toProxyUrl(url) {
+  function toProxyUrl(url, ctMs, rtMs) {
     if (env.runtime === 'android-bridge' && global.location && global.location.hostname === 'shard.local') {
-      return `${global.location.origin}/proxy?url=${encodeURIComponent(url)}`;
+      let p = `${global.location.origin}/proxy?url=${encodeURIComponent(url)}`;
+      if (ctMs) p += `&ct=${Math.round(ctMs)}`;
+      if (rtMs) p += `&rt=${Math.round(rtMs)}`;
+      return p;
     }
     return url;
+  }
+
+  function makeAbortController(timeoutMs, label) {
+    if (typeof AbortController === 'undefined') return { ctrl: null, timer: null };
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      const reason = new Error(label || 'Таймаут сети');
+      try { ctrl.abort(reason); } catch (_) { ctrl.abort(); }
+    }, timeoutMs);
+    return { ctrl, timer };
+  }
+
+  function formatHttpError(status, rawText) {
+    let detail = String(rawText || '').trim();
+    if (detail) {
+      try {
+        const j = JSON.parse(detail);
+        detail = String(j.message || j.error || detail);
+      } catch (_) {}
+      detail = detail.replace(/\s+/g, ' ').trim().slice(0, 48);
+    }
+    return `HTTP ${status}${detail ? ': ' + detail : ''}`;
   }
 
   const Bridge = {
@@ -240,29 +265,35 @@
           headers: { Accept: 'application/json' }
         });
         if (res.status < 200 || res.status >= 300) {
-          throw new Error(`HTTP ${res.status}`);
+          throw new Error(formatHttpError(res.status, typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '')));
         }
         return typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
       }
 
-      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      // Java-прокси завершается раньше JS (ct=4с, rt=7с), чтобы не подвешивать очередь WebView
+      const jsTimeout = Math.max(timeoutMs, 16000);
+      const { ctrl, timer } = makeAbortController(jsTimeout, 'Таймаут запроса');
       try {
-        const res = await fetch(toProxyUrl(url), {
+        const res = await fetch(toProxyUrl(url, 4000, 7000), {
           signal: ctrl ? ctrl.signal : undefined,
           headers: { Accept: 'application/json' }
         });
         if (!res.ok) {
           const txt = await res.text().catch(() => '');
-          throw new Error(`HTTP ${res.status}${txt ? ': ' + txt.slice(0, 60) : ''}`);
+          throw new Error(formatHttpError(res.status, txt));
         }
         return await res.json();
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new Error('Таймаут запроса');
+        }
+        throw err;
       } finally {
         if (timer) clearTimeout(timer);
       }
     },
 
-    async httpDownloadBlob(url, fallbackMime = 'audio/mp4', timeoutMs = 45000) {
+    async httpDownloadBlob(url, fallbackMime = 'audio/mp4', timeoutMs = 90000) {
       const capHttp = getCapacitorHttp();
       if (capHttp) {
         const res = await capHttp.get({
@@ -272,21 +303,20 @@
           readTimeout: timeoutMs
         });
         if (res.status < 200 || res.status >= 300) {
-          throw new Error(`HTTP ${res.status}`);
+          throw new Error(formatHttpError(res.status, ''));
         }
         const mime = (res.headers && (res.headers['content-type'] || res.headers['Content-Type'])) || fallbackMime;
         return base64ToBlob(res.data, mime);
       }
 
-      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      const { ctrl, timer } = makeAbortController(timeoutMs, 'Таймаут скачивания');
       try {
-        const res = await fetch(toProxyUrl(url), {
+        const res = await fetch(toProxyUrl(url, 6000, 15000), {
           signal: ctrl ? ctrl.signal : undefined
         });
         if (!res.ok) {
           const txt = await res.text().catch(() => '');
-          throw new Error(`HTTP ${res.status}${txt ? ': ' + txt.slice(0, 60) : ''}`);
+          throw new Error(formatHttpError(res.status, txt));
         }
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (ct.includes('text/html') || ct.includes('application/json')) {
@@ -297,6 +327,11 @@
           throw new Error('Пустой аудиофайл');
         }
         return blob.type ? blob : new Blob([blob], { type: fallbackMime });
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new Error('Таймаут скачивания');
+        }
+        throw err;
       } finally {
         if (timer) clearTimeout(timer);
       }
