@@ -13,7 +13,7 @@
     libArtist: null,
     libAlbumKey: null,
 
-    // Экран поиска (лупа)
+    // Экран поиска
     searchOpen: false,
     searchTab: 'tracks',   // 'tracks' | 'albums' | 'artists'
     searchQuery: '',
@@ -23,7 +23,7 @@
     showMirrorForm: false,
 
     // Проваливание в альбом или автора в поиске
-    remoteView: null       // null | { type: 'album', data, fromArtist } | { type: 'artist', data, selectMode, selectedIds }
+    remoteView: null
   };
 
   const dom = {};
@@ -46,6 +46,12 @@
     const m = Math.floor(total / 60);
     const s = total % 60;
     return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function showRuntimeError(msg) {
+    if (dom.dockArtist) {
+      dom.dockArtist.textContent = 'ERR: ' + msg;
+    }
   }
 
   function cacheDom() {
@@ -100,6 +106,7 @@
   }
 
   function renderDownloadBar() {
+    if (!Shard.Net) return;
     const snap = Shard.Net.getDownloadSnapshot();
     if (!snap.isVisible) {
       dom.dlBar.hidden = true;
@@ -136,7 +143,7 @@
       dom.dockTitle.textContent = 'Ничего не играет';
       dom.dockArtist.textContent = st.trackOrder.length
         ? 'Выбери трек из списка'
-        : 'Открой лупу сверху для поиска или импорта';
+        : 'Нажми поиск сверху, чтобы найти треки или добавить файлы';
     }
 
     dom.btnPlay.textContent = snap.isPlaying ? 'PAUSE' : 'PLAY';
@@ -158,7 +165,7 @@
     }
   }
 
-  // --- ВКЛАДКА «ТРЕКИ» (с иерархией: Все | Авторы | Альбомы) ---
+  // --- ВКЛАДКА «ТРЕКИ» ---
   function renderTracksSubtabs() {
     return `
       <div class="subtabs">
@@ -200,12 +207,11 @@
 
   function renderTracksView(st) {
     if (st.trackOrder.length === 0) {
-      dom.view.innerHTML = `<div class="empty-note">База пуста. Нажми на лупу сверху — там поиск музыки и локальный импорт.</div>`;
+      dom.view.innerHTML = `<div class="empty-note">База пуста. Открой поиск сверху — там загрузка музыки и импорт с телефона.</div>`;
       return;
     }
 
-    // Открыт конкретный альбом
-    if (ui.libAlbumKey) {
+    if (ui.libAlbumKey && typeof Shard.Store.getAlbumsIndex === 'function') {
       const albums = Shard.Store.getAlbumsIndex(ui.libArtist);
       const alb = albums.find((a) => a.key === ui.libAlbumKey);
       if (alb) {
@@ -226,8 +232,7 @@
       ui.libAlbumKey = null;
     }
 
-    // Открыт конкретный автор
-    if (ui.tracksMode === 'artists' && ui.libArtist) {
+    if (ui.tracksMode === 'artists' && ui.libArtist && typeof Shard.Store.getArtistsIndex === 'function') {
       const albums = Shard.Store.getAlbumsIndex(ui.libArtist);
       const artistEntry = Shard.Store.getArtistsIndex().find((a) => a.artist === ui.libArtist);
       if (artistEntry) {
@@ -265,7 +270,7 @@
 
     const head = renderTracksSubtabs();
 
-    if (ui.tracksMode === 'artists') {
+    if (ui.tracksMode === 'artists' && typeof Shard.Store.getArtistsIndex === 'function') {
       const artists = Shard.Store.getArtistsIndex();
       const html = artists.map((a) => `
         <div class="row-item">
@@ -282,7 +287,7 @@
       return;
     }
 
-    if (ui.tracksMode === 'albums') {
+    if (ui.tracksMode === 'albums' && typeof Shard.Store.getAlbumsIndex === 'function') {
       const albums = Shard.Store.getAlbumsIndex();
       const html = albums.map((alb) => `
         <div class="row-item">
@@ -305,9 +310,9 @@
     dom.view.innerHTML = `${head}<div class="list">${html}</div>`;
   }
 
-  // --- ЭКРАН ПОИСКА И ЗАГРУЗКИ (ЛУПА) ---
+  // --- ЭКРАН ПОИСКА И ЗАГРУЗКИ ---
   function dlButtonHtml(remoteId, actionAttr) {
-    const status = Shard.Net.isQueuedOrSaved(remoteId);
+    const status = Shard.Net ? Shard.Net.isQueuedOrSaved(remoteId) : null;
     if (status === 'saved') {
       return `<button class="btn btn--sm btn--muted" disabled>✓</button>`;
     }
@@ -425,13 +430,16 @@
       }
     }
 
-    const wifiChecked = st.settings.wifiOnly !== false ? 'checked' : '';
-    const mirrorHost = Shard.Net.getActiveMirror().replace(/^https?:\/\//, '');
+    const settings = st.settings || {};
+    const wifiChecked = settings.wifiOnly !== false ? 'checked' : '';
+    const mirrorHost = Shard.Net
+      ? Shard.Net.getActiveMirror().replace(/^https?:\/\//, '')
+      : 'net.js не загружен';
 
     const mirrorFormHtml = ui.showMirrorForm
       ? `
         <form class="inline-row" id="form-mirror">
-          <input class="input" id="input-mirror" type="url" placeholder="https://pipedapi..." value="${escapeHtml(st.settings.customApi || '')}">
+          <input class="input" id="input-mirror" type="url" placeholder="https://pipedapi..." value="${escapeHtml(settings.customApi || '')}">
           <button class="btn btn--sm btn--primary" type="submit">OK</button>
         </form>
       `
@@ -512,8 +520,8 @@
           </label>
           <button type="button" class="mirror-pill" data-action="toggle-mirror" title="Сменить зеркало API">API: ${escapeHtml(mirrorHost)}</button>
         </div>
-        ${mirrorFormHtml}
       </form>
+      ${mirrorFormHtml}
       ${bodyHtml}
     `;
   }
@@ -757,6 +765,14 @@
 
   // --- ОБРАБОТЧИКИ СОБЫТИЙ ---
   function bindEvents() {
+    global.addEventListener('error', (e) => {
+      showRuntimeError(e.message || 'JS error');
+    });
+    global.addEventListener('unhandledrejection', (e) => {
+      const r = e.reason;
+      showRuntimeError(r && r.message ? r.message : String(r));
+    });
+
     dom.btnEnterTest.addEventListener('click', enterPlayer);
 
     dom.btnNukeCache.addEventListener('click', async () => {
@@ -765,7 +781,6 @@
       renderGateInfo();
     });
 
-    // Лупа в шапке
     dom.btnSearch.addEventListener('click', () => {
       ui.searchOpen = !ui.searchOpen;
       renderActiveTab();
@@ -794,11 +809,9 @@
       renderActiveTab();
     });
 
-    // Полоса загрузки
-    dom.btnDlToggle.addEventListener('click', () => Shard.Net.togglePause());
-    dom.btnDlCancel.addEventListener('click', () => Shard.Net.cancelDownloads());
+    dom.btnDlToggle.addEventListener('click', () => Shard.Net && Shard.Net.togglePause());
+    dom.btnDlCancel.addEventListener('click', () => Shard.Net && Shard.Net.cancelDownloads());
 
-    // Делегирование кликов в рабочей области
     dom.view.addEventListener('click', async (e) => {
       const el = e.target.closest('[data-action]');
       if (!el) return;
@@ -806,7 +819,6 @@
       const action = el.dataset.action;
       const st = Shard.Store.getState();
 
-      // Иерархия библиотеки
       if (action === 'tracks-mode') {
         ui.tracksMode = el.dataset.mode;
         ui.libArtist = null;
@@ -838,7 +850,6 @@
         const id = Shard.Store.setQueue(alb.trackIds, Number(el.dataset.index) || 0, 'album', key);
         if (id) await Shard.Audio.loadTrack(id, { autoplay: true });
 
-      // Поиск и скачивание
       } else if (action === 'import-local') {
         if (Shard.Bridge.env.isNative) {
           const tracks = await Shard.Bridge.scanNativeLibrary();
@@ -932,7 +943,6 @@
           Shard.Net.enqueueAlbumsBatch(chosen);
         }
 
-      // Базовые действия плеера
       } else if (action === 'play-all') {
         const idx = Number(el.dataset.index);
         const id = Shard.Store.setQueue(st.trackOrder, idx, 'all', null);
@@ -979,10 +989,11 @@
       }
     });
 
-    // Чекбоксы и селекты внутри рабочей области
     dom.view.addEventListener('change', (e) => {
       if (e.target.id === 'chk-wifi-only') {
-        Shard.Store.setSetting('wifiOnly', e.target.checked);
+        if (typeof Shard.Store.setSetting === 'function') {
+          Shard.Store.setSetting('wifiOnly', e.target.checked);
+        }
         return;
       }
 
@@ -1001,7 +1012,6 @@
       }
     });
 
-    // Формы поиска, зеркала, плейлистов и комбо
     dom.view.addEventListener('submit', (e) => {
       e.preventDefault();
       if (e.target.id === 'form-search') {
@@ -1010,7 +1020,9 @@
         runSearch();
       } else if (e.target.id === 'form-mirror') {
         const inp = $('input-mirror');
-        Shard.Store.setSetting('customApi', inp ? inp.value.trim() : '');
+        if (typeof Shard.Store.setSetting === 'function') {
+          Shard.Store.setSetting('customApi', inp ? inp.value.trim() : '');
+        }
         ui.showMirrorForm = false;
         renderActiveTab();
       } else if (e.target.id === 'form-new-pl') {
@@ -1024,14 +1036,12 @@
       }
     });
 
-    // Кнопки дока
     dom.btnPlay.addEventListener('click', () => Shard.Audio.togglePlay());
     dom.btnNext.addEventListener('click', () => Shard.Audio.next(true));
     dom.btnPrev.addEventListener('click', () => Shard.Audio.prev());
     dom.btnShuffle.addEventListener('click', () => Shard.Store.toggleShuffle());
     dom.btnRepeat.addEventListener('click', () => Shard.Store.cycleRepeat());
 
-    // Перемотка
     dom.seekBar.addEventListener('pointerdown', () => { ui.isSeeking = true; });
     dom.seekBar.addEventListener('touchstart', () => { ui.isSeeking = true; }, { passive: true });
     dom.seekBar.addEventListener('input', () => {
@@ -1043,7 +1053,6 @@
       Shard.Audio.seekRatio(Number(dom.seekBar.value) / 1000);
     });
 
-    // Подписки на движки
     Shard.Store.subscribe((_, reason) => {
       if (dom.shell.hidden) return;
       if (reason === 'track:meta') {
@@ -1060,18 +1069,19 @@
         renderDownloadBar();
         return;
       }
-      // Не сбиваем фокус ввода, если трек докачался, пока ты печатаешь запрос
       const typingSearch = document.activeElement && document.activeElement.id === 'input-search';
       if (!typingSearch) renderActiveTab();
       renderDockMeta();
     });
 
-    Shard.Net.subscribe(() => {
-      if (dom.shell.hidden) return;
-      renderDownloadBar();
-      const typingSearch = document.activeElement && document.activeElement.id === 'input-search';
-      if (ui.searchOpen && !typingSearch) renderActiveTab();
-    });
+    if (Shard.Net) {
+      Shard.Net.subscribe(() => {
+        if (dom.shell.hidden) return;
+        renderDownloadBar();
+        const typingSearch = document.activeElement && document.activeElement.id === 'input-search';
+        if (ui.searchOpen && !typingSearch) renderActiveTab();
+      });
+    }
 
     Shard.Audio.subscribe((type, payload) => {
       if (dom.shell.hidden) return;
@@ -1093,8 +1103,7 @@
       await Shard.Bridge.init();
       await Shard.Store.init();
     } catch (err) {
-      console.error('[Shard] Init error:', err);
-      dom.dockArtist.textContent = 'Ошибка БД: ' + (err && err.message ? err.message : err);
+      showRuntimeError(err && err.message ? err.message : String(err));
     }
 
     Shard.Audio.init();
