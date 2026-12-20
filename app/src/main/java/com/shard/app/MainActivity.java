@@ -3,6 +3,7 @@ package com.shard.app;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentUris;
@@ -13,6 +14,7 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -26,21 +28,36 @@ import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.util.Size;
+import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsetsController;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.schabi.newpipe.extractor.MediaFormat;
+import org.schabi.newpipe.extractor.NewPipe;
+import org.schabi.newpipe.extractor.ServiceList;
+import org.schabi.newpipe.extractor.downloader.Downloader;
+import org.schabi.newpipe.extractor.downloader.Request;
+import org.schabi.newpipe.extractor.downloader.Response;
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException;
+import org.schabi.newpipe.extractor.stream.AudioStream;
+import org.schabi.newpipe.extractor.stream.StreamInfo;
+import org.schabi.newpipe.extractor.stream.VideoStream;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -54,7 +71,10 @@ import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -66,7 +86,15 @@ public class MainActivity extends Activity {
     private static final int REQ_EXPORT_JSON = 1002;
     private static final int REQ_IMPORT_JSON = 1003;
 
+    private static final String NP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+    private static final String LOGIN_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36";
+
+    private static volatile boolean newPipeInitialized = false;
+
     private WebView webView;
+    private Dialog loginDialog;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
 
@@ -194,6 +222,11 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {
             }
 
+            try {
+                CookieManager.getInstance().setAcceptCookie(true);
+            } catch (Throwable ignored) {
+            }
+
             webView = new WebView(this);
             webView.setBackgroundColor(Color.BLACK);
             webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -252,6 +285,397 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
     }
+
+    // --- АВТОРИЗАЦИЯ В YOUTUBE (КУКИ + SAPISIDHASH) ---
+
+    private String getYouTubeCookies() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String c1 = cm.getCookie("https://www.youtube.com");
+            String c2 = cm.getCookie("https://m.youtube.com");
+            if (c1 != null && !c1.isEmpty()) return c1;
+            if (c2 != null && !c2.isEmpty()) return c2;
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    private String extractCookieValue(String cookieHeader, String key) {
+        if (cookieHeader == null || cookieHeader.isEmpty()) return "";
+        String[] parts = cookieHeader.split(";");
+        for (String p : parts) {
+            String trimmed = p.trim();
+            int eq = trimmed.indexOf('=');
+            if (eq > 0 && trimmed.substring(0, eq).trim().equals(key)) {
+                return trimmed.substring(eq + 1).trim();
+            }
+        }
+        return "";
+    }
+
+    private boolean isYtLoggedInInternal() {
+        String cookies = getYouTubeCookies();
+        if (cookies.isEmpty()) return false;
+        return !extractCookieValue(cookies, "SAPISID").isEmpty()
+                || !extractCookieValue(cookies, "__Secure-3PAPISID").isEmpty();
+    }
+
+    private String buildSapisidHash(String cookieHeader, String origin) {
+        String sapisid = extractCookieValue(cookieHeader, "SAPISID");
+        if (sapisid.isEmpty()) {
+            sapisid = extractCookieValue(cookieHeader, "__Secure-3PAPISID");
+        }
+        if (sapisid.isEmpty()) return null;
+
+        try {
+            long ts = System.currentTimeMillis() / 1000L;
+            String input = ts + " " + sapisid + " " + origin;
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder();
+            for (byte b : digest) {
+                hex.append(String.format("%02x", b & 0xff));
+            }
+            return "SAPISIDHASH " + ts + "_" + hex;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void openYtLoginDialog() {
+        if (loginDialog != null && loginDialog.isShowing()) return;
+
+        Dialog dlg = new Dialog(this, android.R.style.Theme_Black_NoTitleBar);
+        loginDialog = dlg;
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.BLACK);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(Color.BLACK);
+        bar.setPadding(28, 24, 20, 24);
+
+        TextView title = new TextView(this);
+        title.setText("ВХОД YOUTUBE");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(14);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        bar.addView(title, titleLp);
+
+        Button doneBtn = new Button(this);
+        doneBtn.setText("ГОТОВО");
+        doneBtn.setTextColor(Color.BLACK);
+        doneBtn.setBackgroundColor(Color.WHITE);
+        doneBtn.setTextSize(12);
+        doneBtn.setPadding(28, 10, 28, 10);
+        doneBtn.setOnClickListener(v -> dlg.dismiss());
+        bar.addView(doneBtn);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.rgb(34, 34, 34));
+
+        WebView loginWv = new WebView(this);
+        loginWv.setBackgroundColor(Color.BLACK);
+        WebSettings s = loginWv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setUserAgentString(LOGIN_USER_AGENT);
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        cm.setAcceptThirdPartyCookies(loginWv, true);
+
+        loginWv.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return false;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                try {
+                    CookieManager.getInstance().flush();
+                } catch (Throwable ignored) {}
+
+                if (url != null && url.contains("youtube.com") && !url.contains("accounts.google.com")) {
+                    if (isYtLoggedInInternal()) {
+                        dlg.dismiss();
+                    }
+                }
+            }
+        });
+
+        root.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(divider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 2));
+        root.addView(loginWv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        dlg.setContentView(root);
+        dlg.setOnDismissListener(d -> {
+            try {
+                CookieManager.getInstance().flush();
+            } catch (Throwable ignored) {}
+            try {
+                loginWv.destroy();
+            } catch (Throwable ignored) {}
+            loginDialog = null;
+            boolean logged = isYtLoggedInInternal();
+            evalJs("window.onShardYtAuthChanged && window.onShardYtAuthChanged(" + logged + ")");
+        });
+
+        dlg.show();
+        loginWv.loadUrl("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fm.youtube.com%2F");
+    }
+
+    private void logoutYtInternal() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            cm.removeAllCookies(val -> {
+                try { cm.flush(); } catch (Throwable ignored) {}
+                evalJs("window.onShardYtAuthChanged && window.onShardYtAuthChanged(false)");
+            });
+        } catch (Throwable ignored) {
+            evalJs("window.onShardYtAuthChanged && window.onShardYtAuthChanged(false)");
+        }
+    }
+
+    // --- NEWPIPE EXTRACTOR ---
+
+    private synchronized void ensureNewPipeInit() {
+        if (newPipeInitialized) return;
+        NewPipe.init(new ShardNewPipeDownloader());
+        newPipeInitialized = true;
+    }
+
+    private class ShardNewPipeDownloader extends Downloader {
+        @Override
+        public Response execute(Request request) throws IOException, ReCaptchaException {
+            String method = request.httpMethod();
+            String currentUrl = request.url();
+            Map<String, List<String>> reqHeaders = request.headers();
+            byte[] body = request.dataToSend();
+
+            HttpURLConnection conn = null;
+            try {
+                int status = -1;
+                String latestUrl = currentUrl;
+
+                for (int i = 0; i < 6; i++) {
+                    URL urlObj = new URL(currentUrl);
+                    conn = (HttpURLConnection) urlObj.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(12000);
+                    conn.setRequestMethod(method);
+
+                    boolean hasUa = false;
+                    String ytClientName = "";
+                    String existingCookie = "";
+
+                    if (reqHeaders != null) {
+                        for (Map.Entry<String, List<String>> entry : reqHeaders.entrySet()) {
+                            String k = entry.getKey();
+                            if (k == null || k.equalsIgnoreCase("Accept-Encoding")) continue;
+                            List<String> vals = entry.getValue();
+                            if (vals == null || vals.isEmpty()) continue;
+
+                            if (k.equalsIgnoreCase("User-Agent")) hasUa = true;
+                            if (k.equalsIgnoreCase("X-YouTube-Client-Name")) ytClientName = vals.get(0);
+                            if (k.equalsIgnoreCase("Cookie")) {
+                                StringBuilder cb = new StringBuilder();
+                                for (String v : vals) {
+                                    if (cb.length() > 0) cb.append("; ");
+                                    cb.append(v);
+                                }
+                                existingCookie = cb.toString();
+                                continue;
+                            }
+
+                            for (String v : vals) {
+                                conn.addRequestProperty(k, v);
+                            }
+                        }
+                    }
+
+                    if (!hasUa) {
+                        conn.setRequestProperty("User-Agent", NP_USER_AGENT);
+                    }
+
+                    // Подкидываем куки аккаунта только на YouTube веб/ТВ-клиенты (мобильные их не принимают)
+                    String host = urlObj.getHost() != null ? urlObj.getHost().toLowerCase() : "";
+                    boolean isYtDomain = host.endsWith("youtube.com");
+                    boolean isMobileClient = "3".equals(ytClientName)
+                            || "5".equals(ytClientName)
+                            || "28".equals(ytClientName)
+                            || "29".equals(ytClientName);
+
+                    if (isYtDomain && !isMobileClient && isYtLoggedInInternal()) {
+                        String ytCookies = getYouTubeCookies();
+                        String mergedCookie = existingCookie.isEmpty()
+                                ? ytCookies
+                                : (ytCookies + "; " + existingCookie);
+                        conn.setRequestProperty("Cookie", mergedCookie);
+
+                        String origin = host.contains("music.youtube.com")
+                                ? "https://music.youtube.com"
+                                : "https://www.youtube.com";
+                        String auth = buildSapisidHash(ytCookies, origin);
+                        if (auth != null) {
+                            conn.setRequestProperty("Authorization", auth);
+                            conn.setRequestProperty("Origin", origin);
+                            conn.setRequestProperty("X-Origin", origin);
+                        }
+                    } else if (!existingCookie.isEmpty()) {
+                        conn.setRequestProperty("Cookie", existingCookie);
+                    }
+
+                    if (body != null && body.length > 0 && ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method))) {
+                        conn.setDoOutput(true);
+                        try (OutputStream os = conn.getOutputStream()) {
+                            os.write(body);
+                        }
+                    }
+
+                    status = conn.getResponseCode();
+                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (loc == null || loc.isEmpty()) break;
+                        currentUrl = new URL(urlObj, loc).toString();
+                        latestUrl = currentUrl;
+                        if (status == 303) {
+                            method = "GET";
+                            body = null;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn == null) {
+                    throw new IOException("Redirect failed");
+                }
+
+                if (status == 429) {
+                    throw new ReCaptchaException("reCaptcha Challenge requested", latestUrl);
+                }
+
+                String reason = conn.getResponseMessage();
+                if (reason == null) reason = "";
+
+                InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                String respBody = readAllUtf8(is);
+
+                Map<String, List<String>> cleanHeaders = new HashMap<>();
+                Map<String, List<String>> rawHeaders = conn.getHeaderFields();
+                if (rawHeaders != null) {
+                    for (Map.Entry<String, List<String>> e : rawHeaders.entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null) {
+                            cleanHeaders.put(e.getKey(), new ArrayList<>(e.getValue()));
+                        }
+                    }
+                }
+
+                return new Response(status, reason, cleanHeaders, respBody, latestUrl);
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+
+    private JSONObject extractViaNewPipe(String videoId) throws Exception {
+        ensureNewPipeInit();
+        String watchUrl = "https://www.youtube.com/watch?v=" + videoId;
+        StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl);
+
+        JSONObject bestM4a = null;
+        int bestM4aBr = -1;
+        JSONObject bestOther = null;
+        int bestOtherBr = -1;
+
+        List<AudioStream> audios = info.getAudioStreams();
+        if (audios != null) {
+            for (AudioStream a : audios) {
+                if (a == null || !a.isUrl()) continue;
+                String u = a.getContent();
+                if (u == null || u.isEmpty()) continue;
+
+                MediaFormat fmt = a.getFormat();
+                String mime = (fmt != null && fmt.getMimeType() != null) ? fmt.getMimeType() : "audio/mp4";
+                int br = a.getAverageBitrate();
+
+                JSONObject entry = new JSONObject();
+                entry.put("url", u);
+                entry.put("mime", mime);
+                entry.put("ua", NP_USER_AGENT);
+                entry.put("bitrate", br);
+
+                if (fmt == MediaFormat.M4A || mime.contains("mp4")) {
+                    if (br > bestM4aBr) {
+                        bestM4aBr = br;
+                        bestM4a = entry;
+                    }
+                } else if (br > bestOtherBr) {
+                    bestOtherBr = br;
+                    bestOther = entry;
+                }
+            }
+        }
+
+        JSONObject fallbackProg = null;
+        if (bestM4a == null && bestOther == null) {
+            List<VideoStream> vids = info.getVideoStreams();
+            if (vids != null) {
+                for (VideoStream v : vids) {
+                    if (v == null || !v.isUrl()) continue;
+                    String u = v.getContent();
+                    if (u == null || u.isEmpty()) continue;
+                    MediaFormat fmt = v.getFormat();
+                    if (fmt == MediaFormat.MPEG_4) {
+                        fallbackProg = new JSONObject();
+                        fallbackProg.put("url", u);
+                        fallbackProg.put("mime", "audio/mp4");
+                        fallbackProg.put("ua", NP_USER_AGENT);
+                        fallbackProg.put("bitrate", 128000);
+                        break;
+                    }
+                }
+            }
+        }
+
+        JSONArray picked = new JSONArray();
+        if (bestM4a != null) picked.put(bestM4a);
+        if (bestOther != null) picked.put(bestOther);
+        if (fallbackProg != null) picked.put(fallbackProg);
+
+        if (picked.length() == 0) {
+            throw new IOException("NewPipe: нет аудиопотоков");
+        }
+
+        JSONObject res = new JSONObject();
+        res.put("ok", true);
+        res.put("client", "NewPipe");
+        res.put("title", info.getName() != null ? info.getName() : "");
+        res.put("uploader", info.getUploaderName() != null ? info.getUploaderName() : "");
+        res.put("duration", (int) Math.max(0, info.getDuration()));
+        res.put("streams", picked);
+        return res;
+    }
+
+    // --- ПРАВА И ФАЙЛЫ ---
 
     private String getAudioPermissionName() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -318,6 +742,10 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (loginDialog != null && loginDialog.isShowing()) {
+            loginDialog.dismiss();
+            return;
+        }
         if (webView == null) {
             moveTaskToBack(true);
             return;
@@ -332,6 +760,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         mainHandler.removeCallbacks(progressTicker);
+        if (loginDialog != null && loginDialog.isShowing()) {
+            try { loginDialog.dismiss(); } catch (Exception ignored) {}
+        }
         if (noisyRegistered) {
             try {
                 unregisterReceiver(noisyReceiver);
@@ -740,7 +1171,7 @@ public class MainActivity extends Activity {
             conn.setConnectTimeout(3500);
             conn.setReadTimeout(4500);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15");
+            conn.setRequestProperty("User-Agent", NP_USER_AGENT);
             conn.setRequestProperty("Origin", "https://www.youtube.com");
 
             String payload = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20260708.00.00\",\"hl\":\"en\",\"gl\":\"US\"}}}";
@@ -880,35 +1311,9 @@ public class MainActivity extends Activity {
                 }
             }
 
-            // Резервный прогрессивный MP4 (HTML5 <audio> проигрывает его нативно)
-            JSONObject bestProg = null;
-            int bestProgBr = Integer.MAX_VALUE;
-            JSONArray formats = sd.optJSONArray("formats");
-            if (formats != null) {
-                for (int i = 0; i < formats.length(); i++) {
-                    JSONObject f = formats.optJSONObject(i);
-                    if (f == null) continue;
-                    String streamUrl = f.optString("url", "");
-                    String mime = f.optString("mimeType", "");
-                    if (streamUrl.isEmpty() || !mime.contains("mp4")) continue;
-
-                    int br = f.optInt("bitrate", 500000);
-                    if (br < bestProgBr) {
-                        bestProgBr = br;
-                        JSONObject entry = new JSONObject();
-                        entry.put("url", streamUrl);
-                        entry.put("mime", "audio/mp4");
-                        entry.put("ua", ua);
-                        entry.put("bitrate", br);
-                        bestProg = entry;
-                    }
-                }
-            }
-
             JSONArray picked = new JSONArray();
             if (bestM4a != null) picked.put(bestM4a);
             if (bestOtherAudio != null) picked.put(bestOtherAudio);
-            if (bestProg != null) picked.put(bestProg);
 
             if (picked.length() == 0) {
                 throw new IOException("Потоки зашифрованы");
@@ -951,24 +1356,29 @@ public class MainActivity extends Activity {
             return jsonResponse(400, "{\"ok\":false,\"error\":\"Bad videoId\"}");
         }
 
-        String visitorData = fetchVisitorDataSafe();
         StringBuilder errLog = new StringBuilder();
 
+        // 1. Основной движок: NewPipeExtractor (расшифровывает подписи + использует куки входа YT)
+        try {
+            JSONObject npRes = extractViaNewPipe(videoId);
+            return jsonResponse(200, npRes.toString());
+        } catch (Throwable e) {
+            String m = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            errLog.append("NewPipe: ").append(m);
+        }
+
+        // 2. Резервный прямой InnerTube (на случай сбоя парсера)
+        String visitorData = fetchVisitorDataSafe();
         Object[][] clients = new Object[][]{
                 {
-                        "VISIONOS", "1.02", "101",
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-                        "Apple", "RealityDevice17,1", "visionOS", "2.0", 0
+                        "ANDROID_VR", "1.65.10", "28",
+                        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                        "Oculus", "Quest 3", "Android", "12L", 32
                 },
                 {
                         "IOS", "20.10.4", "5",
                         "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
                         "Apple", "iPhone16,2", "iPhone", "18.3.2.22D82", 0
-                },
-                {
-                        "ANDROID_VR", "1.65.10", "28",
-                        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                        "Oculus", "Quest 3", "Android", "12L", 32
                 }
         };
 
@@ -1002,7 +1412,7 @@ public class MainActivity extends Activity {
             err.put("error", errLog.toString());
             return jsonResponse(502, err.toString());
         } catch (Exception e) {
-            return jsonResponse(502, "{\"ok\":false,\"error\":\"InnerTube failed\"}");
+            return jsonResponse(502, "{\"ok\":false,\"error\":\"Extraction failed\"}");
         }
     }
 
@@ -1179,6 +1589,21 @@ public class MainActivity extends Activity {
     }
 
     private class ShardBridge {
+
+        @JavascriptInterface
+        public boolean isYtLoggedIn() {
+            return isYtLoggedInInternal();
+        }
+
+        @JavascriptInterface
+        public void openYtLogin() {
+            mainHandler.post(MainActivity.this::openYtLoginDialog);
+        }
+
+        @JavascriptInterface
+        public void logoutYt() {
+            mainHandler.post(MainActivity.this::logoutYtInternal);
+        }
 
         @JavascriptInterface
         public boolean hasPermission() {
