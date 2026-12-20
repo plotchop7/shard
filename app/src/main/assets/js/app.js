@@ -9,20 +9,23 @@
     isSeeking: false,
 
     // Иерархия во вкладке «Треки»
-    tracksMode: 'all',     // 'all' | 'artists' | 'albums'
+    tracksMode: 'all',
     libArtist: null,
     libAlbumKey: null,
 
     // Экран поиска
     searchOpen: false,
-    searchTab: 'tracks',   // 'tracks' | 'albums' | 'artists'
+    searchTab: 'tracks',
     searchQuery: '',
     searchLoading: false,
+    searchLoadingMore: false,
     searchError: '',
     searchResults: [],
+    searchNextPage: null,
+    searchFilter: '',
+    searchMirror: '',
     showMirrorForm: false,
 
-    // Проваливание в альбом или автора в поиске
     remoteView: null
   };
 
@@ -114,6 +117,15 @@
     }
 
     dom.dlBar.hidden = false;
+
+    if (!snap.running && !snap.waitingWifi && snap.pending === 0 && snap.note) {
+      dom.dlStatus.textContent = snap.note;
+      dom.dlFill.style.width = '100%';
+      dom.btnDlToggle.hidden = true;
+      return;
+    }
+
+    dom.btnDlToggle.hidden = false;
     const step = Math.min(snap.done + (snap.activeTitle ? 1 : 0), Math.max(snap.total, 1));
     if (snap.waitingWifi) {
       dom.dlStatus.textContent = `Жду Wi-Fi · ${snap.done}/${snap.total}`;
@@ -414,7 +426,7 @@
       ${batchControls}
       <div class="sub-heading">Альбомы и релизы (${art.albums.length})</div>
       <div class="list">${albumsHtml}</div>
-      ${tracksHtml ? `<div class="sub-heading">Популярные треки</div><div class="list">${tracksHtml}</div>` : ''}
+      ${tracksHtml ? `<div class="sub-heading">Популярные треки (${art.tracks.length})</div><div class="list">${tracksHtml}</div>` : ''}
     `;
   }
 
@@ -439,7 +451,7 @@
     const mirrorFormHtml = ui.showMirrorForm
       ? `
         <form class="inline-row" id="form-mirror">
-          <input class="input" id="input-mirror" type="url" placeholder="https://pipedapi..." value="${escapeHtml(settings.customApi || '')}">
+          <input class="input" id="input-mirror" type="url" placeholder="https://api.piped..." value="${escapeHtml(settings.customApi || '')}">
           <button class="btn btn--sm btn--primary" type="submit">OK</button>
         </form>
       `
@@ -448,9 +460,14 @@
     let bodyHtml = '';
     if (ui.searchLoading) {
       bodyHtml = `<div class="empty-note">Ищу...</div>`;
-    } else if (ui.searchError) {
+    } else if (ui.searchError && ui.searchResults.length === 0) {
       bodyHtml = `<div class="empty-note">${escapeHtml(ui.searchError)}</div>`;
     } else if (ui.searchResults.length > 0) {
+      const moreBtn = ui.searchNextPage
+        ? `<button class="btn" data-action="search-more" ${ui.searchLoadingMore ? 'disabled' : ''}>${ui.searchLoadingMore ? 'Подгружаю...' : `Загрузить ещё (показано ${ui.searchResults.length})`}</button>`
+        : '';
+      const errNote = ui.searchError ? `<div class="row-sub">${escapeHtml(ui.searchError)}</div>` : '';
+
       bodyHtml = `<div class="list">` + ui.searchResults.map((item, idx) => {
         if (item.kind === 'track') {
           return `
@@ -489,7 +506,7 @@
             </div>
           </div>
         `;
-      }).join('') + `</div>`;
+      }).join('') + `</div>${errNote}${moreBtn}`;
     } else if (ui.searchQuery) {
       bodyHtml = `<div class="empty-note">Ничего не найдено.</div>`;
     } else {
@@ -702,6 +719,7 @@
     const q = ui.searchQuery.trim();
     if (!q) {
       ui.searchResults = [];
+      ui.searchNextPage = null;
       ui.searchError = '';
       renderActiveTab();
       return;
@@ -709,16 +727,54 @@
 
     ui.remoteView = null;
     ui.searchLoading = true;
+    ui.searchLoadingMore = false;
     ui.searchError = '';
+    ui.searchNextPage = null;
     renderActiveTab();
 
     try {
-      ui.searchResults = await Shard.Net.search(q, ui.searchTab);
+      const res = await Shard.Net.search(q, ui.searchTab);
+      ui.searchResults = res.items || [];
+      ui.searchNextPage = res.nextpage || null;
+      ui.searchFilter = res.filter || '';
+      ui.searchMirror = res.mirror || '';
     } catch (err) {
       ui.searchResults = [];
       ui.searchError = err.message || 'Ошибка сети';
     } finally {
       ui.searchLoading = false;
+      renderActiveTab();
+    }
+  }
+
+  async function loadMoreSearch() {
+    if (!ui.searchNextPage || ui.searchLoadingMore) return;
+    ui.searchLoadingMore = true;
+    ui.searchError = '';
+    renderActiveTab();
+
+    try {
+      const res = await Shard.Net.searchNextPage({
+        query: ui.searchQuery.trim(),
+        kind: ui.searchTab,
+        filter: ui.searchFilter,
+        mirror: ui.searchMirror,
+        nextpage: ui.searchNextPage
+      });
+
+      const seen = new Set(ui.searchResults.map((x) => x.remoteId || x.id));
+      (res.items || []).forEach((it) => {
+        const key = it.remoteId || it.id;
+        if (!seen.has(key)) {
+          seen.add(key);
+          ui.searchResults.push(it);
+        }
+      });
+      ui.searchNextPage = res.nextpage || null;
+    } catch (err) {
+      ui.searchError = err.message || 'Не удалось подгрузить ещё';
+    } finally {
+      ui.searchLoadingMore = false;
       renderActiveTab();
     }
   }
@@ -864,6 +920,8 @@
         if (inp) ui.searchQuery = inp.value;
         if (ui.searchQuery.trim()) runSearch();
         else renderActiveTab();
+      } else if (action === 'search-more') {
+        loadMoreSearch();
       } else if (action === 'toggle-mirror') {
         ui.showMirrorForm = !ui.showMirrorForm;
         renderActiveTab();
