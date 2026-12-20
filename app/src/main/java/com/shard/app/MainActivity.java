@@ -44,11 +44,14 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
@@ -702,41 +705,60 @@ public class MainActivity extends Activity {
         return new WebResourceResponse("image/jpeg", null, 200, "OK", headers, new ByteArrayInputStream(bytes));
     }
 
+    private int parseClampedInt(String raw, int fallback, int min, int max) {
+        if (raw == null || raw.trim().isEmpty()) return fallback;
+        try {
+            int val = Integer.parseInt(raw.trim());
+            return Math.max(min, Math.min(max, val));
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
     private WebResourceResponse handleProxyRequest(Uri uri) {
         String targetUrl = uri.getQueryParameter("url");
         if (targetUrl == null || (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://"))) {
             return proxyErrorResponse(400, "Bad proxy URL");
         }
 
+        int connectTimeout = parseClampedInt(uri.getQueryParameter("ct"), 4500, 1500, 15000);
+        int readTimeout = parseClampedInt(uri.getQueryParameter("rt"), 8000, 2000, 30000);
+
         HttpURLConnection conn = null;
         try {
             String currentUrl = targetUrl;
+            int status = -1;
             for (int i = 0; i < 6; i++) {
                 URL url = new URL(currentUrl);
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(12000);
-                conn.setReadTimeout(35000);
+                conn.setConnectTimeout(connectTimeout);
+                conn.setReadTimeout(readTimeout);
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36");
                 conn.setRequestProperty("Accept", "*/*");
 
-                int code = conn.getResponseCode();
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                status = conn.getResponseCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                     String location = conn.getHeaderField("Location");
                     conn.disconnect();
-                    if (location == null || location.isEmpty()) break;
+                    conn = null;
+                    if (location == null || location.isEmpty()) {
+                        return proxyErrorResponse(502, "Empty redirect");
+                    }
                     currentUrl = new URL(url, location).toString();
+                    if (!currentUrl.startsWith("https://") && !currentUrl.startsWith("http://")) {
+                        return proxyErrorResponse(400, "Bad redirect URL");
+                    }
                     continue;
                 }
                 break;
             }
 
             if (conn == null) {
-                return proxyErrorResponse(502, "No connection");
+                return proxyErrorResponse(502, "Too many redirects");
             }
 
-            int status = conn.getResponseCode();
             String reason = conn.getResponseMessage();
             if (reason == null || reason.trim().isEmpty()) {
                 reason = (status >= 200 && status < 300) ? "OK" : "Error";
@@ -758,16 +780,34 @@ public class MainActivity extends Activity {
                 }
             }
 
-            InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            if (stream == null) {
-                stream = new ByteArrayInputStream(new byte[0]);
+            final HttpURLConnection activeConn = conn;
+            InputStream rawStream = status >= 400 ? activeConn.getErrorStream() : activeConn.getInputStream();
+            if (rawStream == null) {
+                activeConn.disconnect();
+                rawStream = new ByteArrayInputStream(new byte[0]);
+            } else {
+                rawStream = new FilterInputStream(rawStream) {
+                    @Override
+                    public void close() throws IOException {
+                        try {
+                            super.close();
+                        } finally {
+                            try { activeConn.disconnect(); } catch (Exception ignored) {}
+                        }
+                    }
+                };
             }
 
             Map<String, String> headers = new HashMap<>();
             headers.put("Access-Control-Allow-Origin", "*");
             headers.put("Cache-Control", "no-store");
 
-            return new WebResourceResponse(mime, encoding, status, reason, headers, stream);
+            return new WebResourceResponse(mime, encoding, status, reason, headers, rawStream);
+        } catch (SocketTimeoutException e) {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+            return proxyErrorResponse(504, "Proxy timeout");
         } catch (Exception e) {
             if (conn != null) {
                 try { conn.disconnect(); } catch (Exception ignored) {}
