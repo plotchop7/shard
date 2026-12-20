@@ -3,7 +3,7 @@
 
   const Shard = (global.Shard = global.Shard || {});
 
-  // Пул зеркал Piped API
+  // Пул зеркал Piped API (основной — для поиска, альбомов и авторов)
   const DEFAULT_MIRRORS = [
     'https://api.piped.private.coffee',
     'https://pipedapi.kavin.rocks',
@@ -13,7 +13,7 @@
     'https://pipedapi.r4fo.com'
   ];
 
-  // Резервный канал через Invidious
+  // Резерв на случай недоступности прямого InnerTube
   const INVIDIOUS_MIRRORS = [
     'https://inv.nadeko.net',
     'https://yewtu.be',
@@ -22,7 +22,7 @@
   ];
 
   let activeMirror = DEFAULT_MIRRORS[0];
-  const mirrorCooldown = new Map(); // host -> timestamp
+  const mirrorCooldown = new Map();
   const listeners = new Set();
 
   const dl = {
@@ -80,7 +80,6 @@
 
   function pickBestError(errs) {
     if (!errs.length) return 'Не удалось скачать аудиопоток';
-    // Сначала показываем реальный ответ сервера, а не таймаут
     const real = errs.find((e) => !/таймаут|timeout|504|abort/i.test(e.msg));
     return (real || errs[0]).text;
   }
@@ -151,7 +150,41 @@
   async function downloadRemoteAudio(remoteId) {
     const errs = [];
 
-    // 1. Пробуем зеркала Piped
+    // 1. Прямой канал в YouTube InnerTube через MainActivity.java (/ytinfo)
+    if (typeof Shard.Bridge.fetchDirectYtInfo === 'function') {
+      try {
+        const direct = await Shard.Bridge.fetchDirectYtInfo(remoteId);
+        if (direct && direct.ok && Array.isArray(direct.streams) && direct.streams.length > 0) {
+          for (const st of direct.streams) {
+            try {
+              const blob = await Shard.Bridge.httpDownloadBlob(
+                st.url,
+                st.mime || 'audio/mp4',
+                120000,
+                st.ua || ''
+              );
+              return {
+                blob,
+                meta: {
+                  title: direct.title || '',
+                  uploader: direct.uploader || '',
+                  duration: Number(direct.duration) || 0
+                },
+                mime: st.mime || blob.type || 'audio/mp4'
+              };
+            } catch (dlErr) {
+              const msg = dlErr && dlErr.message ? dlErr.message : 'Сбой потока';
+              errs.push({ msg, text: `yt(${direct.client}): ${msg}` });
+            }
+          }
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : 'Ошибка InnerTube';
+        errs.push({ msg, text: `yt-direct: ${msg}` });
+      }
+    }
+
+    // 2. Резерв через зеркала Piped
     const mirrors = getMirrorCandidates();
     for (const base of mirrors) {
       try {
@@ -166,7 +199,7 @@
 
         for (const st of candidates) {
           try {
-            const blob = await Shard.Bridge.httpDownloadBlob(st.url, st.mimeType || 'audio/mp4', 90000);
+            const blob = await Shard.Bridge.httpDownloadBlob(st.url, st.mimeType || 'audio/mp4', 120000);
             mirrorCooldown.delete(base);
             activeMirror = base;
             return {
@@ -191,7 +224,7 @@
       }
     }
 
-    // 2. Резервный канал через Invidious
+    // 3. Резерв через Invidious
     const invList = orderByHealth(INVIDIOUS_MIRRORS);
     for (const inv of invList) {
       try {
@@ -214,7 +247,7 @@
           for (const u of urls) {
             try {
               const mime = String(fmt.type || 'audio/mp4').split(';')[0];
-              const blob = await Shard.Bridge.httpDownloadBlob(u, mime, 90000);
+              const blob = await Shard.Bridge.httpDownloadBlob(u, mime, 120000);
               mirrorCooldown.delete(inv);
               return {
                 blob,
