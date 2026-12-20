@@ -89,6 +89,7 @@ public class MainActivity extends Activity {
     private int previewLoadToken = 0;
 
     private String pendingExportJson = null;
+    private volatile String cachedVisitorData = null;
 
     private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> mainHandler.post(() -> {
         if (focusChange == AudioManager.AUDIOFOCUS_LOSS || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
@@ -715,6 +716,296 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String readAllUtf8(InputStream is) throws IOException {
+        if (is == null) return "";
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            bos.write(buf, 0, n);
+        }
+        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private String fetchVisitorDataSafe() {
+        if (cachedVisitorData != null && !cachedVisitorData.isEmpty()) {
+            return cachedVisitorData;
+        }
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(3500);
+            conn.setReadTimeout(4500);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15");
+            conn.setRequestProperty("Origin", "https://www.youtube.com");
+
+            String payload = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20260708.00.00\",\"hl\":\"en\",\"gl\":\"US\"}}}";
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload.getBytes(StandardCharsets.UTF_8));
+            }
+
+            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                String raw = readAllUtf8(conn.getInputStream());
+                JSONObject obj = new JSONObject(raw);
+                JSONObject rc = obj.optJSONObject("responseContext");
+                if (rc != null) {
+                    String vd = rc.optString("visitorData", "");
+                    if (!vd.isEmpty()) {
+                        cachedVisitorData = vd;
+                        return vd;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+        return "";
+    }
+
+    private JSONObject requestInnerTubePlayer(
+            String videoId,
+            String clientName,
+            String clientVersion,
+            String clientIdHeader,
+            String ua,
+            String deviceMake,
+            String deviceModel,
+            String osName,
+            String osVersion,
+            int androidSdk,
+            String visitorData
+    ) throws Exception {
+        JSONObject client = new JSONObject();
+        client.put("clientName", clientName);
+        client.put("clientVersion", clientVersion);
+        client.put("hl", "en");
+        client.put("gl", "US");
+        if (deviceMake != null) client.put("deviceMake", deviceMake);
+        if (deviceModel != null) client.put("deviceModel", deviceModel);
+        if (osName != null) client.put("osName", osName);
+        if (osVersion != null) client.put("osVersion", osVersion);
+        if (androidSdk > 0) client.put("androidSdkVersion", androidSdk);
+        if (ua != null) client.put("userAgent", ua);
+        if (visitorData != null && !visitorData.isEmpty()) client.put("visitorData", visitorData);
+
+        JSONObject context = new JSONObject();
+        context.put("client", client);
+
+        JSONObject body = new JSONObject();
+        body.put("videoId", videoId);
+        body.put("contentCheckOk", true);
+        body.put("racyCheckOk", true);
+        body.put("context", context);
+
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", ua);
+            conn.setRequestProperty("X-YouTube-Client-Name", clientIdHeader);
+            conn.setRequestProperty("X-YouTube-Client-Version", clientVersion);
+            conn.setRequestProperty("Origin", "https://www.youtube.com");
+            if (visitorData != null && !visitorData.isEmpty()) {
+                conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
+            }
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+
+            int code = conn.getResponseCode();
+            InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String raw = readAllUtf8(is);
+            if (code < 200 || code >= 300) {
+                throw new IOException("HTTP " + code);
+            }
+
+            JSONObject json = new JSONObject(raw);
+            JSONObject playability = json.optJSONObject("playabilityStatus");
+            String status = playability != null ? playability.optString("status", "") : "";
+            if (!"OK".equalsIgnoreCase(status)) {
+                String reason = playability != null ? playability.optString("reason", "") : "";
+                throw new IOException(status + (reason.isEmpty() ? "" : ": " + reason));
+            }
+
+            JSONObject sd = json.optJSONObject("streamingData");
+            if (sd == null) {
+                throw new IOException("Нет streamingData");
+            }
+
+            JSONObject bestM4a = null;
+            int bestM4aBr = -1;
+            JSONObject bestOtherAudio = null;
+            int bestOtherBr = -1;
+
+            JSONArray adaptive = sd.optJSONArray("adaptiveFormats");
+            if (adaptive != null) {
+                for (int i = 0; i < adaptive.length(); i++) {
+                    JSONObject f = adaptive.optJSONObject(i);
+                    if (f == null) continue;
+                    String streamUrl = f.optString("url", "");
+                    String mime = f.optString("mimeType", "");
+                    if (streamUrl.isEmpty() || !mime.startsWith("audio/")) continue;
+
+                    int br = f.optInt("bitrate", 0);
+                    String cleanMime = mime.split(";")[0].trim();
+                    JSONObject entry = new JSONObject();
+                    entry.put("url", streamUrl);
+                    entry.put("mime", cleanMime);
+                    entry.put("ua", ua);
+                    entry.put("bitrate", br);
+
+                    if (cleanMime.contains("mp4")) {
+                        if (br > bestM4aBr) {
+                            bestM4aBr = br;
+                            bestM4a = entry;
+                        }
+                    } else if (br > bestOtherBr) {
+                        bestOtherBr = br;
+                        bestOtherAudio = entry;
+                    }
+                }
+            }
+
+            // Резервный прогрессивный MP4 (HTML5 <audio> проигрывает его нативно)
+            JSONObject bestProg = null;
+            int bestProgBr = Integer.MAX_VALUE;
+            JSONArray formats = sd.optJSONArray("formats");
+            if (formats != null) {
+                for (int i = 0; i < formats.length(); i++) {
+                    JSONObject f = formats.optJSONObject(i);
+                    if (f == null) continue;
+                    String streamUrl = f.optString("url", "");
+                    String mime = f.optString("mimeType", "");
+                    if (streamUrl.isEmpty() || !mime.contains("mp4")) continue;
+
+                    int br = f.optInt("bitrate", 500000);
+                    if (br < bestProgBr) {
+                        bestProgBr = br;
+                        JSONObject entry = new JSONObject();
+                        entry.put("url", streamUrl);
+                        entry.put("mime", "audio/mp4");
+                        entry.put("ua", ua);
+                        entry.put("bitrate", br);
+                        bestProg = entry;
+                    }
+                }
+            }
+
+            JSONArray picked = new JSONArray();
+            if (bestM4a != null) picked.put(bestM4a);
+            if (bestOtherAudio != null) picked.put(bestOtherAudio);
+            if (bestProg != null) picked.put(bestProg);
+
+            if (picked.length() == 0) {
+                throw new IOException("Потоки зашифрованы");
+            }
+
+            JSONObject vd = json.optJSONObject("videoDetails");
+            JSONObject res = new JSONObject();
+            res.put("ok", true);
+            res.put("client", clientName);
+            res.put("title", vd != null ? vd.optString("title", "") : "");
+            res.put("uploader", vd != null ? vd.optString("author", "") : "");
+            res.put("duration", vd != null ? vd.optInt("lengthSeconds", 0) : 0);
+            res.put("streams", picked);
+            return res;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private WebResourceResponse jsonResponse(int status, String json) {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Access-Control-Allow-Origin", "*");
+        headers.put("Cache-Control", "no-store");
+        byte[] body = (json != null ? json : "{}").getBytes(StandardCharsets.UTF_8);
+        return new WebResourceResponse(
+                "application/json",
+                "UTF-8",
+                status,
+                status >= 200 && status < 300 ? "OK" : "Error",
+                headers,
+                new ByteArrayInputStream(body)
+        );
+    }
+
+    private WebResourceResponse handleYtInfoRequest(Uri uri) {
+        String videoId = uri.getQueryParameter("id");
+        if (videoId == null || !videoId.matches("[A-Za-z0-9_-]{11}")) {
+            return jsonResponse(400, "{\"ok\":false,\"error\":\"Bad videoId\"}");
+        }
+
+        String visitorData = fetchVisitorDataSafe();
+        StringBuilder errLog = new StringBuilder();
+
+        Object[][] clients = new Object[][]{
+                {
+                        "VISIONOS", "1.02", "101",
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+                        "Apple", "RealityDevice17,1", "visionOS", "2.0", 0
+                },
+                {
+                        "IOS", "20.10.4", "5",
+                        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                        "Apple", "iPhone16,2", "iPhone", "18.3.2.22D82", 0
+                },
+                {
+                        "ANDROID_VR", "1.65.10", "28",
+                        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                        "Oculus", "Quest 3", "Android", "12L", 32
+                }
+        };
+
+        for (Object[] c : clients) {
+            String cName = (String) c[0];
+            try {
+                JSONObject res = requestInnerTubePlayer(
+                        videoId,
+                        cName,
+                        (String) c[1],
+                        (String) c[2],
+                        (String) c[3],
+                        (String) c[4],
+                        (String) c[5],
+                        (String) c[6],
+                        (String) c[7],
+                        (Integer) c[8],
+                        visitorData
+                );
+                return jsonResponse(200, res.toString());
+            } catch (Exception e) {
+                if (errLog.length() > 0) errLog.append("; ");
+                String m = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                errLog.append(cName).append(": ").append(m);
+            }
+        }
+
+        try {
+            JSONObject err = new JSONObject();
+            err.put("ok", false);
+            err.put("error", errLog.toString());
+            return jsonResponse(502, err.toString());
+        } catch (Exception e) {
+            return jsonResponse(502, "{\"ok\":false,\"error\":\"InnerTube failed\"}");
+        }
+    }
+
     private WebResourceResponse handleProxyRequest(Uri uri) {
         String targetUrl = uri.getQueryParameter("url");
         if (targetUrl == null || (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://"))) {
@@ -723,6 +1014,10 @@ public class MainActivity extends Activity {
 
         int connectTimeout = parseClampedInt(uri.getQueryParameter("ct"), 4500, 1500, 15000);
         int readTimeout = parseClampedInt(uri.getQueryParameter("rt"), 8000, 2000, 30000);
+        String customUa = uri.getQueryParameter("ua");
+        String userAgent = (customUa != null && !customUa.trim().isEmpty())
+                ? customUa.trim()
+                : "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
 
         HttpURLConnection conn = null;
         try {
@@ -735,7 +1030,7 @@ public class MainActivity extends Activity {
                 conn.setConnectTimeout(connectTimeout);
                 conn.setReadTimeout(readTimeout);
                 conn.setRequestMethod("GET");
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36");
+                conn.setRequestProperty("User-Agent", userAgent);
                 conn.setRequestProperty("Accept", "*/*");
 
                 status = conn.getResponseCode();
@@ -840,6 +1135,10 @@ public class MainActivity extends Activity {
             String path = uri.getPath();
             if (path == null || path.equals("/")) {
                 path = "/index.html";
+            }
+
+            if (path.equals("/ytinfo")) {
+                return handleYtInfoRequest(uri);
             }
 
             if (path.equals("/proxy")) {
