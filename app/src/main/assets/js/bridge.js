@@ -200,6 +200,13 @@
     return null;
   }
 
+  function toProxyUrl(url) {
+    if (env.runtime === 'android-bridge' && global.location && global.location.hostname === 'shard.local') {
+      return `${global.location.origin}/proxy?url=${encodeURIComponent(url)}`;
+    }
+    return url;
+  }
+
   const Bridge = {
     env,
 
@@ -214,7 +221,6 @@
     computeFileHash,
     sanitizePathPart,
 
-    // Проверка сети: блокирует только если точно известно, что включена мобильная сеть
     isWifiReady() {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
       const conn = navigator && (navigator.connection || navigator.mozConnection || navigator.webkitConnection);
@@ -224,7 +230,7 @@
       return true;
     },
 
-    async httpGetJson(url, timeoutMs = 9000) {
+    async httpGetJson(url, timeoutMs = 10000) {
       const capHttp = getCapacitorHttp();
       if (capHttp) {
         const res = await capHttp.get({
@@ -242,25 +248,28 @@
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
       try {
-        const res = await fetch(url, {
+        const res = await fetch(toProxyUrl(url), {
           signal: ctrl ? ctrl.signal : undefined,
           headers: { Accept: 'application/json' }
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) {
+          const txt = await res.text().catch(() => '');
+          throw new Error(`HTTP ${res.status}${txt ? ': ' + txt.slice(0, 60) : ''}`);
+        }
         return await res.json();
       } finally {
         if (timer) clearTimeout(timer);
       }
     },
 
-    async httpDownloadBlob(url, fallbackMime = 'audio/mp4') {
+    async httpDownloadBlob(url, fallbackMime = 'audio/mp4', timeoutMs = 45000) {
       const capHttp = getCapacitorHttp();
       if (capHttp) {
         const res = await capHttp.get({
           url,
           responseType: 'blob',
           connectTimeout: 15000,
-          readTimeout: 60000
+          readTimeout: timeoutMs
         });
         if (res.status < 200 || res.status >= 300) {
           throw new Error(`HTTP ${res.status}`);
@@ -269,11 +278,28 @@
         return base64ToBlob(res.data, mime);
       }
 
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const blob = await res.blob();
-      if (!blob.size) throw new Error('Пустой аудиофайл');
-      return blob;
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+      try {
+        const res = await fetch(toProxyUrl(url), {
+          signal: ctrl ? ctrl.signal : undefined
+        });
+        if (!res.ok) {
+          const txt = await res.text().catch(() => '');
+          throw new Error(`HTTP ${res.status}${txt ? ': ' + txt.slice(0, 60) : ''}`);
+        }
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html') || ct.includes('application/json')) {
+          throw new Error('Сервер отдал не аудио');
+        }
+        const blob = await res.blob();
+        if (!blob || blob.size < 1024) {
+          throw new Error('Пустой аудиофайл');
+        }
+        return blob.type ? blob : new Blob([blob], { type: fallbackMime });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     },
 
     async saveState(stateObj) {
@@ -307,7 +333,6 @@
       return txOp(STORE_FILES, 'readwrite', (store) => store.delete(id));
     },
 
-    // Сохраняет скачанный трек: в APK через Filesystem по папкам, в тесте — в IndexedDB
     async saveAudioAsset(id, blob, meta) {
       const artistDir = sanitizePathPart(meta.artist || 'Неизвестный исполнитель');
       const albumDir = sanitizePathPart(meta.album || 'Синглы');
