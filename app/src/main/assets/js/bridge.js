@@ -200,11 +200,16 @@
     return null;
   }
 
-  function toProxyUrl(url, ctMs, rtMs) {
-    if (env.runtime === 'android-bridge' && global.location && global.location.hostname === 'shard.local') {
+  function isLocalAndroidHost() {
+    return env.runtime === 'android-bridge' && global.location && global.location.hostname === 'shard.local';
+  }
+
+  function toProxyUrl(url, ctMs, rtMs, ua) {
+    if (isLocalAndroidHost()) {
       let p = `${global.location.origin}/proxy?url=${encodeURIComponent(url)}`;
       if (ctMs) p += `&ct=${Math.round(ctMs)}`;
       if (rtMs) p += `&rt=${Math.round(rtMs)}`;
+      if (ua) p += `&ua=${encodeURIComponent(ua)}`;
       return p;
     }
     return url;
@@ -255,6 +260,29 @@
       return true;
     },
 
+    // Прямой вызов InnerTube через MainActivity.java (/ytinfo)
+    async fetchDirectYtInfo(videoId) {
+      if (!isLocalAndroidHost()) return null;
+      const { ctrl, timer } = makeAbortController(22000, 'Таймаут YouTube');
+      try {
+        const res = await fetch(`${global.location.origin}/ytinfo?id=${encodeURIComponent(videoId)}`, {
+          signal: ctrl ? ctrl.signal : undefined
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || !data.ok) {
+          throw new Error((data && data.error) ? data.error : `HTTP ${res.status}`);
+        }
+        return data;
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new Error('Таймаут YouTube');
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+
     async httpGetJson(url, timeoutMs = 10000) {
       const capHttp = getCapacitorHttp();
       if (capHttp) {
@@ -270,11 +298,10 @@
         return typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
       }
 
-      // Java-прокси завершается раньше JS (ct=4с, rt=7с), чтобы не подвешивать очередь WebView
       const jsTimeout = Math.max(timeoutMs, 16000);
       const { ctrl, timer } = makeAbortController(jsTimeout, 'Таймаут запроса');
       try {
-        const res = await fetch(toProxyUrl(url, 4000, 7000), {
+        const res = await fetch(toProxyUrl(url, 4000, 7000, ''), {
           signal: ctrl ? ctrl.signal : undefined,
           headers: { Accept: 'application/json' }
         });
@@ -293,7 +320,7 @@
       }
     },
 
-    async httpDownloadBlob(url, fallbackMime = 'audio/mp4', timeoutMs = 90000) {
+    async httpDownloadBlob(url, fallbackMime = 'audio/mp4', timeoutMs = 120000, ua = '') {
       const capHttp = getCapacitorHttp();
       if (capHttp) {
         const res = await capHttp.get({
@@ -311,7 +338,7 @@
 
       const { ctrl, timer } = makeAbortController(timeoutMs, 'Таймаут скачивания');
       try {
-        const res = await fetch(toProxyUrl(url, 6000, 15000), {
+        const res = await fetch(toProxyUrl(url, 6000, 20000, ua), {
           signal: ctrl ? ctrl.signal : undefined
         });
         if (!res.ok) {
