@@ -1,29 +1,19 @@
 (function (global) {
   'use strict';
-
   const Shard = (global.Shard = global.Shard || {});
 
-  // Пул зеркал Piped API (основной — для поиска, альбомов и авторов)
+  // Резерв только для браузерного тест-режима (Acode) или ручного кастомного зеркала
   const DEFAULT_MIRRORS = [
     'https://api.piped.private.coffee',
     'https://pipedapi.kavin.rocks',
     'https://pipedapi.leptons.xyz',
-    'https://pipedapi.adminforge.de',
-    'https://pipedapi.drgns.space',
-    'https://pipedapi.r4fo.com'
-  ];
-
-  // Резерв на случай недоступности прямого InnerTube
-  const INVIDIOUS_MIRRORS = [
-    'https://inv.nadeko.net',
-    'https://yewtu.be',
-    'https://invidious.nerdvpn.de',
-    'https://invidious.f5.si'
+    'https://pipedapi.adminforge.de'
   ];
 
   let activeMirror = DEFAULT_MIRRORS[0];
   const mirrorCooldown = new Map();
   const listeners = new Set();
+  let activeAbortCtrl = null;
 
   const dl = {
     queue: [],
@@ -78,12 +68,6 @@
     mirrorCooldown.set(base, Date.now() + 90000);
   }
 
-  function pickBestError(errs) {
-    if (!errs.length) return 'Не удалось скачать аудиопоток';
-    const real = errs.find((e) => !/таймаут|timeout|504|abort/i.test(e.msg));
-    return (real || errs[0]).text;
-  }
-
   function extractVideoId(urlOrId) {
     const s = String(urlOrId || '');
     const m = s.match(/[?&]v=([A-Za-z0-9_-]{11})/) || s.match(/^([A-Za-z0-9_-]{11})$/);
@@ -102,6 +86,11 @@
     return m ? m[1] : null;
   }
 
+  function useNativeNewPipe() {
+    const custom = (Shard.Store.getState().settings?.customApi || '').trim();
+    return Boolean(Shard.Bridge.isLocalAndroidHost && Shard.Bridge.isLocalAndroidHost()) && !custom;
+  }
+
   function getMirrorCandidates() {
     const custom = (Shard.Store.getState().settings?.customApi || '').trim().replace(/\/+$/, '');
     const list = [];
@@ -113,27 +102,63 @@
     return orderByHealth(list);
   }
 
-  async function apiGet(path) {
+  async function pipedGet(path) {
     const mirrors = getMirrorCandidates();
     const errs = [];
-
     for (const base of mirrors) {
       try {
-        const data = await Shard.Bridge.httpGetJson(`${base}${path}`, 16000);
-        if (data && data.error) {
-          throw new Error(data.message || data.error);
-        }
+        const data = await Shard.Bridge.httpGetJson(`${base}${path}`, 15000);
+        if (data && data.error) throw new Error(data.message || data.error);
         mirrorCooldown.delete(base);
         activeMirror = base;
         return data;
       } catch (err) {
         markMirrorFailed(base);
-        const msg = err && err.message ? err.message : 'Ошибка';
-        errs.push({ msg, text: `${hostOf(base)}: ${msg}` });
+        errs.push(`${hostOf(base)}: ${err && err.message ? err.message : 'Ошибка'}`);
       }
     }
+    throw new Error(`Зеркала недоступны (${errs[0] || 'нет ответа'})`);
+  }
 
-    throw new Error(`Зеркала недоступны (${pickBestError(errs)})`);
+  function mapPipedSearchItems(items, kind) {
+    if (!Array.isArray(items)) return [];
+    if (kind === 'tracks') {
+      return items.map((it) => {
+        const remoteId = extractVideoId(it.url);
+        if (!remoteId) return null;
+        return {
+          kind: 'track',
+          remoteId,
+          title: String(it.title || 'Без названия').trim(),
+          artist: cleanArtist(it.uploaderName),
+          album: 'Синглы',
+          duration: Number(it.duration) || 0
+        };
+      }).filter(Boolean);
+    }
+    if (kind === 'albums') {
+      return items.map((it) => {
+        const playlistId = extractPlaylistId(it.url);
+        if (!playlistId) return null;
+        return {
+          kind: 'album',
+          id: playlistId,
+          title: String(it.name || it.title || 'Без названия').trim(),
+          artist: cleanArtist(it.uploaderName),
+          count: Number(it.videos) || 0
+        };
+      }).filter(Boolean);
+    }
+    return items.map((it) => {
+      const channelId = extractChannelId(it.url);
+      if (!channelId) return null;
+      return {
+        kind: 'artist',
+        id: channelId,
+        name: cleanArtist(it.name || it.title),
+        subs: Number(it.subscribers) || 0
+      };
+    }).filter(Boolean);
   }
 
   function rankAudioStreams(streams) {
@@ -147,183 +172,78 @@
     return [...m4a, ...others].slice(0, 2);
   }
 
-  async function downloadRemoteAudio(remoteId) {
-    const errs = [];
-
-    // 1. Прямой канал в YouTube InnerTube через MainActivity.java (/ytinfo)
-    if (typeof Shard.Bridge.fetchDirectYtInfo === 'function') {
-      try {
-        const direct = await Shard.Bridge.fetchDirectYtInfo(remoteId);
-        if (direct && direct.ok && Array.isArray(direct.streams) && direct.streams.length > 0) {
-          for (const st of direct.streams) {
-            try {
-              const blob = await Shard.Bridge.httpDownloadBlob(
-                st.url,
-                st.mime || 'audio/mp4',
-                120000,
-                st.ua || ''
-              );
-              return {
-                blob,
-                meta: {
-                  title: direct.title || '',
-                  uploader: direct.uploader || '',
-                  duration: Number(direct.duration) || 0
-                },
-                mime: st.mime || blob.type || 'audio/mp4'
-              };
-            } catch (dlErr) {
-              const msg = dlErr && dlErr.message ? dlErr.message : 'Сбой потока';
-              errs.push({ msg, text: `yt(${direct.client}): ${msg}` });
-            }
-          }
-        }
-      } catch (err) {
-        const msg = err && err.message ? err.message : 'Ошибка InnerTube';
-        errs.push({ msg, text: `yt-direct: ${msg}` });
-      }
+  async function downloadTrackItem(item, signal) {
+    // 1. В APK качаем напрямую через Java (NewPipeExtractor + чанки на диск)
+    if (Shard.Bridge.isLocalAndroidHost && Shard.Bridge.isLocalAndroidHost()) {
+      const saved = await Shard.Bridge.nativeYtDownload(item, signal);
+      return {
+        id: `yt_${item.remoteId}`,
+        remoteId: item.remoteId,
+        title: saved.title || item.title || 'Без названия',
+        artist: cleanArtist(saved.artist || item.artist),
+        album: saved.album || item.album || 'Синглы',
+        trackNumber: item.trackNumber || 0,
+        duration: item.duration || Number(saved.duration) || 0,
+        folderPath: saved.folderPath || '',
+        fileName: saved.fileName || '',
+        mime: saved.mime || 'audio/mp4',
+        size: Number(saved.size) || 0,
+        nativePath: saved.nativePath,
+        relPath: saved.relPath || null,
+        addedAt: Date.now()
+      };
     }
 
-    // 2. Резерв через зеркала Piped
+    // 2. В браузерном тест-режиме — через Piped + IndexedDB
     const mirrors = getMirrorCandidates();
+    let lastErr = 'Не удалось скачать';
     for (const base of mirrors) {
+      if (signal && signal.aborted) throw new Error('Отменено');
       try {
-        const info = await Shard.Bridge.httpGetJson(`${base}/streams/${encodeURIComponent(remoteId)}`, 16000);
-        if (!info || info.error) {
-          throw new Error(info?.message || info?.error || 'Пустой ответ');
-        }
+        const info = await Shard.Bridge.httpGetJson(`${base}/streams/${encodeURIComponent(item.remoteId)}`, 15000);
+        if (!info || info.error) throw new Error(info?.message || info?.error || 'Пустой ответ');
         const candidates = rankAudioStreams(info.audioStreams);
-        if (!candidates.length) {
-          throw new Error('Нет аудиопотоков');
-        }
-
+        if (!candidates.length) throw new Error('Нет аудиопотоков');
         for (const st of candidates) {
           try {
-            const blob = await Shard.Bridge.httpDownloadBlob(st.url, st.mimeType || 'audio/mp4', 120000);
-            mirrorCooldown.delete(base);
-            activeMirror = base;
+            const blob = await Shard.Bridge.httpDownloadBlob(st.url, st.mimeType || 'audio/mp4', 120000, '', signal);
+            const id = `yt_${item.remoteId}`;
+            const meta = {
+              title: item.title || info.title || 'Без названия',
+              artist: cleanArtist(item.artist || info.uploader),
+              album: item.album || 'Синглы',
+              trackNumber: item.trackNumber || 0
+            };
+            const saved = await Shard.Bridge.saveAudioAsset(id, blob, meta);
             return {
-              blob,
-              meta: {
-                title: info.title,
-                uploader: info.uploader,
-                duration: Number(info.duration) || 0
-              },
-              mime: blob.type || st.mimeType || 'audio/mp4'
+              id,
+              remoteId: item.remoteId,
+              title: meta.title,
+              artist: meta.artist,
+              album: meta.album,
+              trackNumber: meta.trackNumber,
+              duration: item.duration || Number(info.duration) || 0,
+              folderPath: saved.folderPath,
+              fileName: saved.fileName,
+              mime: blob.type || st.mimeType || 'audio/mp4',
+              size: blob.size,
+              nativePath: null,
+              relPath: null,
+              addedAt: Date.now()
             };
           } catch (dlErr) {
-            const msg = dlErr && dlErr.message ? dlErr.message : 'Сбой потока';
-            errs.push({ msg, text: `${hostOf(base)} audio: ${msg}` });
+            if (signal && signal.aborted) throw new Error('Отменено');
+            lastErr = dlErr && dlErr.message ? dlErr.message : 'Сбой потока';
           }
         }
         markMirrorFailed(base);
       } catch (err) {
+        if (signal && signal.aborted) throw new Error('Отменено');
         markMirrorFailed(base);
-        const msg = err && err.message ? err.message : 'Ошибка';
-        errs.push({ msg, text: `${hostOf(base)}: ${msg}` });
+        lastErr = `${hostOf(base)}: ${err && err.message ? err.message : 'Ошибка'}`;
       }
     }
-
-    // 3. Резерв через Invidious
-    const invList = orderByHealth(INVIDIOUS_MIRRORS);
-    for (const inv of invList) {
-      try {
-        const info = await Shard.Bridge.httpGetJson(`${inv}/api/v1/videos/${encodeURIComponent(remoteId)}`, 16000);
-        const formats = (info?.adaptiveFormats || [])
-          .filter((f) => String(f.type || '').startsWith('audio/') && f.url)
-          .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-
-        const m4a = formats.filter((f) => String(f.type || '').includes('mp4'));
-        const ordered = [...m4a, ...formats.filter((f) => !m4a.includes(f))].slice(0, 2);
-        if (!ordered.length) {
-          throw new Error('Нет аудиоформатов');
-        }
-
-        for (const fmt of ordered) {
-          const urls = [fmt.url];
-          if (fmt.itag) {
-            urls.push(`${inv}/latest_version?id=${encodeURIComponent(remoteId)}&itag=${encodeURIComponent(fmt.itag)}&local=true`);
-          }
-          for (const u of urls) {
-            try {
-              const mime = String(fmt.type || 'audio/mp4').split(';')[0];
-              const blob = await Shard.Bridge.httpDownloadBlob(u, mime, 120000);
-              mirrorCooldown.delete(inv);
-              return {
-                blob,
-                meta: {
-                  title: info.title,
-                  uploader: info.author,
-                  duration: Number(info.lengthSeconds) || 0
-                },
-                mime: blob.type || mime
-              };
-            } catch (dlErr) {
-              const msg = dlErr && dlErr.message ? dlErr.message : 'Сбой потока';
-              errs.push({ msg, text: `${hostOf(inv)} audio: ${msg}` });
-            }
-          }
-        }
-        markMirrorFailed(inv);
-      } catch (err) {
-        markMirrorFailed(inv);
-        const msg = err && err.message ? err.message : 'Ошибка';
-        errs.push({ msg, text: `${hostOf(inv)}: ${msg}` });
-      }
-    }
-
-    global.__shardLastDlErrors = errs;
-    throw new Error(pickBestError(errs));
-  }
-
-  function mapSearchItems(items, kind) {
-    if (!Array.isArray(items)) return [];
-
-    if (kind === 'tracks') {
-      return items
-        .map((it) => {
-          const remoteId = extractVideoId(it.url);
-          if (!remoteId) return null;
-          return {
-            kind: 'track',
-            remoteId,
-            title: String(it.title || 'Без названия').trim(),
-            artist: cleanArtist(it.uploaderName),
-            album: 'Синглы',
-            duration: Number(it.duration) || 0
-          };
-        })
-        .filter(Boolean);
-    }
-
-    if (kind === 'albums') {
-      return items
-        .map((it) => {
-          const playlistId = extractPlaylistId(it.url);
-          if (!playlistId) return null;
-          return {
-            kind: 'album',
-            id: playlistId,
-            title: String(it.name || it.title || 'Без названия').trim(),
-            artist: cleanArtist(it.uploaderName),
-            count: Number(it.videos) || 0
-          };
-        })
-        .filter(Boolean);
-    }
-
-    return items
-      .map((it) => {
-        const channelId = extractChannelId(it.url);
-        if (!channelId) return null;
-        return {
-          kind: 'artist',
-          id: channelId,
-          name: cleanArtist(it.name || it.title),
-          subs: Number(it.subscribers) || 0
-        };
-      })
-      .filter(Boolean);
+    throw new Error(lastErr);
   }
 
   function sleep(ms) {
@@ -350,7 +270,6 @@
         emit();
         break;
       }
-
       if (!checkWifiLock()) {
         dl.waitingWifi = true;
         dl.note = 'Жду Wi-Fi...';
@@ -360,7 +279,6 @@
 
       const item = dl.queue.shift();
       if (!item || !item.remoteId) continue;
-
       if (Shard.Store.hasRemoteTrack(item.remoteId)) {
         dl.done++;
         emit();
@@ -371,47 +289,26 @@
       dl.note = '';
       emit();
 
+      activeAbortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       try {
-        const downloaded = await downloadRemoteAudio(item.remoteId);
-        const id = `yt_${item.remoteId}`;
-
-        const meta = {
-          title: item.title || downloaded.meta.title || 'Без названия',
-          artist: cleanArtist(item.artist || downloaded.meta.uploader),
-          album: item.album || 'Синглы',
-          trackNumber: item.trackNumber || 0
-        };
-
-        const saved = await Shard.Bridge.saveAudioAsset(id, downloaded.blob, meta);
-
-        Shard.Store.addTracks([{
-          id,
-          remoteId: item.remoteId,
-          title: meta.title,
-          artist: meta.artist,
-          album: meta.album,
-          trackNumber: meta.trackNumber,
-          duration: item.duration || downloaded.meta.duration || 0,
-          folderPath: saved.folderPath,
-          fileName: saved.fileName,
-          mime: downloaded.mime,
-          size: downloaded.blob.size,
-          nativePath: saved.nativePath,
-          addedAt: Date.now()
-        }]);
-
+        const trackRecord = await downloadTrackItem(item, activeAbortCtrl ? activeAbortCtrl.signal : null);
+        Shard.Store.addTracks([trackRecord]);
         dl.done++;
       } catch (err) {
-        console.warn('[Shard.Net] Ошибка загрузки трека:', item.title, err);
-        dl.failed++;
-        dl.lastError = err && err.message ? err.message : 'Ошибка сети';
+        const msg = err && err.message ? err.message : 'Ошибка сети';
+        if (msg !== 'Отменено' && msg !== 'Загрузка отменена') {
+          console.warn('[Shard.Net] Ошибка загрузки трека:', item.title, err);
+          dl.failed++;
+          dl.lastError = msg;
+        }
+      } finally {
+        activeAbortCtrl = null;
       }
 
       dl.active = null;
       emit();
-
       if (dl.queue.length > 0 && !dl.paused) {
-        await sleep(350);
+        await sleep(250);
       }
     }
 
@@ -445,20 +342,21 @@
       conn.addEventListener('change', tryResume);
     }
   }
-
   bindNetworkAutoResume();
 
   const Net = {
     getActiveMirror() {
       const custom = (Shard.Store.getState().settings?.customApi || '').trim();
-      return custom || activeMirror;
+      if (custom) return custom;
+      if (Shard.Bridge.isLocalAndroidHost && Shard.Bridge.isLocalAndroidHost()) {
+        return 'NewPipe (прямой)';
+      }
+      return activeMirror;
     },
-
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
-
     getDownloadSnapshot() {
       const pending = dl.queue.length + (dl.active ? 1 : 0);
       return {
@@ -474,7 +372,6 @@
         note: dl.note
       };
     },
-
     isQueuedOrSaved(remoteId) {
       if (!remoteId) return false;
       if (Shard.Store.hasRemoteTrack(remoteId)) return 'saved';
@@ -483,10 +380,19 @@
       return null;
     },
 
-    // --- ПОИСК С ПАГИНАЦИЕЙ ---
     async search(query, kind = 'tracks') {
       const q = String(query || '').trim();
-      if (!q) return { items: [], nextpage: null, filter: '', mirror: activeMirror };
+      if (!q) return { items: [], nextpage: null, filter: '', mirror: '' };
+
+      if (useNativeNewPipe()) {
+        const res = await Shard.Bridge.nativeYtSearch(q, kind);
+        return {
+          items: res.items || [],
+          nextpage: res.nextToken || null,
+          filter: kind,
+          mirror: 'native'
+        };
+      }
 
       const filterMap = {
         tracks: ['music_songs', 'videos'],
@@ -494,21 +400,18 @@
         artists: ['music_artists', 'channels']
       };
       const filters = filterMap[kind] || ['music_songs'];
-
       let res = null;
       let usedFilter = filters[0];
-
       for (const f of filters) {
-        const data = await apiGet(`/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(f)}`);
+        const data = await pipedGet(`/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(f)}`);
         if (data && Array.isArray(data.items) && data.items.length > 0) {
           res = data;
           usedFilter = f;
           break;
         }
       }
-
       return {
-        items: mapSearchItems(res ? res.items : [], kind),
+        items: mapPipedSearchItems(res ? res.items : [], kind),
         nextpage: res && res.nextpage ? res.nextpage : null,
         filter: usedFilter,
         mirror: activeMirror
@@ -516,105 +419,87 @@
     },
 
     async searchNextPage(ctx) {
-      if (!ctx || !ctx.nextpage || !ctx.query || !ctx.filter) {
-        return { items: [], nextpage: null };
+      if (!ctx || !ctx.nextpage) return { items: [], nextpage: null };
+
+      if (ctx.mirror === 'native' && Shard.Bridge.isLocalAndroidHost && Shard.Bridge.isLocalAndroidHost()) {
+        const res = await Shard.Bridge.nativeYtSearchMore(ctx.nextpage);
+        return {
+          items: res.items || [],
+          nextpage: res.nextToken || null
+        };
       }
-      const base = ctx.mirror || activeMirror;
-      const url = `${base}/nextpage/search?nextpage=${encodeURIComponent(ctx.nextpage)}&q=${encodeURIComponent(ctx.query)}&filter=${encodeURIComponent(ctx.filter)}`;
-      const data = await Shard.Bridge.httpGetJson(url, 16000);
-      if (data && data.error) {
-        throw new Error(data.message || data.error);
-      }
+
+      const data = await pipedGet(
+        `/nextpage/search?nextpage=${encodeURIComponent(ctx.nextpage)}&q=${encodeURIComponent(ctx.query)}&filter=${encodeURIComponent(ctx.filter)}`
+      );
       return {
-        items: mapSearchItems(data ? data.items : [], ctx.kind),
+        items: mapPipedSearchItems(data ? data.items : [], ctx.kind),
         nextpage: data && data.nextpage ? data.nextpage : null
       };
     },
 
     async fetchAlbum(playlistId, fallbackTitle = '', fallbackArtist = '') {
-      const data = await apiGet(`/playlists/${encodeURIComponent(playlistId)}`);
+      if (useNativeNewPipe()) {
+        const data = await Shard.Bridge.nativeYtAlbum(playlistId);
+        return {
+          id: data.id || playlistId,
+          title: data.title || fallbackTitle || 'Альбом',
+          artist: cleanArtist(data.artist || fallbackArtist),
+          tracks: data.tracks || []
+        };
+      }
+
+      const data = await pipedGet(`/playlists/${encodeURIComponent(playlistId)}`);
       const albumTitle = String(data.name || fallbackTitle || 'Альбом').trim();
       const albumArtist = cleanArtist(data.uploader || fallbackArtist);
-
-      const tracks = (data.relatedStreams || [])
-        .map((st, idx) => {
-          const remoteId = extractVideoId(st.url);
-          if (!remoteId) return null;
-          return {
-            remoteId,
-            title: String(st.title || 'Без названия').trim(),
-            artist: cleanArtist(st.uploaderName || albumArtist),
-            album: albumTitle,
-            trackNumber: idx + 1,
-            duration: Number(st.duration) || 0
-          };
-        })
-        .filter(Boolean);
-
-      return {
-        id: playlistId,
-        title: albumTitle,
-        artist: albumArtist,
-        tracks
-      };
+      const tracks = (data.relatedStreams || []).map((st, idx) => {
+        const remoteId = extractVideoId(st.url);
+        if (!remoteId) return null;
+        return {
+          remoteId,
+          title: String(st.title || 'Без названия').trim(),
+          artist: cleanArtist(st.uploaderName || albumArtist),
+          album: albumTitle,
+          trackNumber: idx + 1,
+          duration: Number(st.duration) || 0
+        };
+      }).filter(Boolean);
+      return { id: playlistId, title: albumTitle, artist: albumArtist, tracks };
     },
 
     async fetchArtist(channelId, fallbackName = '') {
-      const data = await apiGet(`/channel/${encodeURIComponent(channelId)}`);
-      const artistName = cleanArtist(data.name || fallbackName);
+      if (useNativeNewPipe()) {
+        const data = await Shard.Bridge.nativeYtArtist(channelId, fallbackName);
+        return {
+          id: data.id || channelId,
+          name: cleanArtist(data.name || fallbackName),
+          albums: data.albums || [],
+          tracks: data.tracks || []
+        };
+      }
 
+      const data = await pipedGet(`/channel/${encodeURIComponent(channelId)}`);
+      const artistName = cleanArtist(data.name || fallbackName);
       const seenTrack = new Set();
-      const tracks = (data.relatedStreams || [])
-        .map((st) => {
-          const remoteId = extractVideoId(st.url);
-          if (!remoteId || seenTrack.has(remoteId)) return null;
-          seenTrack.add(remoteId);
-          return {
-            remoteId,
-            title: String(st.title || 'Без названия').trim(),
-            artist: cleanArtist(st.uploaderName || artistName),
-            album: 'Синглы',
-            trackNumber: 0,
-            duration: Number(st.duration) || 0
-          };
-        })
-        .filter(Boolean);
+      const tracks = (data.relatedStreams || []).map((st) => {
+        const remoteId = extractVideoId(st.url);
+        if (!remoteId || seenTrack.has(remoteId)) return null;
+        seenTrack.add(remoteId);
+        return {
+          remoteId,
+          title: String(st.title || 'Без названия').trim(),
+          artist: cleanArtist(st.uploaderName || artistName),
+          album: 'Синглы',
+          trackNumber: 0,
+          duration: Number(st.duration) || 0
+        };
+      }).filter(Boolean);
 
       const albumsMap = new Map();
-      const tabs = Array.isArray(data.tabs) ? data.tabs : [];
-      const plTab = tabs.find((t) => /albums|playlists/i.test(String(t.name || '')));
-      if (plTab && plTab.data) {
-        try {
-          const tabRes = await apiGet(`/channels/tabs?data=${encodeURIComponent(plTab.data)}`);
-          (tabRes.content || []).forEach((it) => {
-            const id = extractPlaylistId(it.url);
-            if (!id || albumsMap.has(id)) return;
-            albumsMap.set(id, {
-              id,
-              title: String(it.name || it.title || 'Релиз').trim(),
-              artist: artistName,
-              count: Number(it.videos) || 0
-            });
-          });
-        } catch (_) {}
-      }
-
-      if (albumsMap.size === 0 && artistName) {
-        try {
-          const found = await this.search(artistName, 'albums');
-          (found.items || []).forEach((alb) => {
-            if (!albumsMap.has(alb.id)) {
-              albumsMap.set(alb.id, {
-                id: alb.id,
-                title: alb.title,
-                artist: alb.artist || artistName,
-                count: alb.count || 0
-              });
-            }
-          });
-        } catch (_) {}
-      }
-
+      const found = await this.search(artistName, 'albums').catch(() => ({ items: [] }));
+      (found.items || []).forEach((alb) => {
+        if (!albumsMap.has(alb.id)) albumsMap.set(alb.id, alb);
+      });
       return {
         id: channelId,
         name: artistName,
@@ -623,11 +508,9 @@
       };
     },
 
-    // --- ОЧЕРЕДЬ ЗАГРУЗОК ---
     enqueueTracks(items) {
       let added = 0;
       let skipped = 0;
-
       for (const raw of (items || [])) {
         if (!raw || !raw.remoteId) continue;
         if (this.isQueuedOrSaved(raw.remoteId)) {
@@ -645,7 +528,6 @@
         dl.total++;
         added++;
       }
-
       if (added > 0) {
         dl.paused = false;
         dl.note = '';
@@ -654,12 +536,10 @@
       }
       return { added, skipped };
     },
-
     async enqueueAlbumById(playlistId, fallbackTitle = '', fallbackArtist = '') {
       const alb = await this.fetchAlbum(playlistId, fallbackTitle, fallbackArtist);
       return this.enqueueTracks(alb.tracks);
     },
-
     async enqueueAlbumsBatch(albums) {
       let totalAdded = 0;
       for (const alb of (albums || [])) {
@@ -672,7 +552,6 @@
       }
       return totalAdded;
     },
-
     togglePause() {
       if (dl.paused || dl.waitingWifi) {
         dl.paused = false;
@@ -683,13 +562,17 @@
         emit();
       }
     },
-
     cancelDownloads() {
       dl.queue = [];
       dl.paused = true;
       dl.waitingWifi = false;
       dl.note = '';
       dl.lastError = '';
+      Shard.Bridge.cancelNativeDownload();
+      if (activeAbortCtrl) {
+        try { activeAbortCtrl.abort(); } catch (_) {}
+        activeAbortCtrl = null;
+      }
       if (!dl.running) {
         dl.total = 0;
         dl.done = 0;
