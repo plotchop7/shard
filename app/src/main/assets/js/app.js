@@ -1,19 +1,13 @@
 (function (global) {
   'use strict';
-
   const Shard = (global.Shard = global.Shard || {});
-
   const ui = {
     activeTab: 'tracks',
     openPlaylistId: null,
     isSeeking: false,
-
-    // Иерархия во вкладке «Треки»
     tracksMode: 'all',
     libArtist: null,
     libAlbumKey: null,
-
-    // Экран поиска
     searchOpen: false,
     searchTab: 'tracks',
     searchQuery: '',
@@ -25,10 +19,9 @@
     searchFilter: '',
     searchMirror: '',
     showMirrorForm: false,
-
-    remoteView: null
+    remoteView: null,
+    lastDlRenderSig: ''
   };
-
   const dom = {};
 
   function $(id) {
@@ -51,9 +44,15 @@
     return `${m}:${String(s).padStart(2, '0')}`;
   }
 
-  function showRuntimeError(msg) {
+  function isEditingInput() {
+    const el = document.activeElement;
+    if (!el || !dom.view || !dom.view.contains(el)) return false;
+    return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
+  }
+
+  function showRuntimeMessage(msg) {
     if (dom.dockArtist) {
-      dom.dockArtist.textContent = 'ERR: ' + msg;
+      dom.dockArtist.textContent = String(msg || '');
     }
   }
 
@@ -65,20 +64,17 @@
     dom.gateGroups = $('gate-groups');
     dom.btnEnterTest = $('btn-enter-test');
     dom.btnNukeCache = $('btn-nuke-cache');
-
     dom.shell = $('app-shell');
     dom.envBadge = $('env-badge');
     dom.btnSearch = $('btn-search');
     dom.fileInput = $('file-input');
     dom.navTabs = $('nav-tabs');
     dom.view = $('view-container');
-
     dom.dlBar = $('dl-bar');
     dom.dlStatus = $('dl-status');
     dom.dlFill = $('dl-progress-fill');
     dom.btnDlToggle = $('btn-dl-toggle');
     dom.btnDlCancel = $('btn-dl-cancel');
-
     dom.dockTitle = $('dock-title');
     dom.dockArtist = $('dock-artist');
     dom.timeCur = $('time-cur');
@@ -94,7 +90,6 @@
   function renderGateInfo() {
     const env = Shard.Bridge.env;
     const st = Shard.Store.getState();
-
     dom.gateRuntime.textContent = env.runtime.toUpperCase();
     dom.gateIdb.textContent = env.hasIDB ? 'OK' : 'OFF';
     dom.gateTracks.textContent = String(st.trackOrder.length);
@@ -115,16 +110,13 @@
       dom.dlBar.hidden = true;
       return;
     }
-
     dom.dlBar.hidden = false;
-
     if (!snap.running && !snap.waitingWifi && snap.pending === 0 && snap.note) {
       dom.dlStatus.textContent = snap.note;
       dom.dlFill.style.width = '100%';
       dom.btnDlToggle.hidden = true;
       return;
     }
-
     dom.btnDlToggle.hidden = false;
     const step = Math.min(snap.done + (snap.activeTitle ? 1 : 0), Math.max(snap.total, 1));
     if (snap.waitingWifi) {
@@ -134,7 +126,6 @@
     } else {
       dom.dlStatus.textContent = `Загрузка ${step}/${snap.total}${snap.activeTitle ? ' · ' + snap.activeTitle : ''}`;
     }
-
     const pct = snap.total > 0 ? Math.round((snap.done / snap.total) * 100) : 0;
     dom.dlFill.style.width = `${pct}%`;
     dom.btnDlToggle.textContent = (snap.paused || snap.waitingWifi) ? '▶' : 'II';
@@ -145,7 +136,6 @@
     const pb = st.playback;
     const track = Shard.Store.getCurrentTrack();
     const snap = Shard.Audio.getSnapshot();
-
     if (track) {
       dom.dockTitle.textContent = track.title;
       dom.dockArtist.textContent = track.album && track.album !== 'Без альбома'
@@ -157,7 +147,6 @@
         ? 'Выбери трек из списка'
         : 'Нажми поиск сверху, чтобы найти треки или добавить файлы';
     }
-
     dom.btnPlay.textContent = snap.isPlaying ? 'PAUSE' : 'PLAY';
     dom.btnShuffle.classList.toggle('is-on', pb.shuffle);
     dom.btnRepeat.textContent = `REP:${pb.repeat.toUpperCase()}`;
@@ -168,10 +157,8 @@
     const stTrack = Shard.Store.getCurrentTrack();
     const cur = snap ? snap.currentTime : (Shard.Store.getState().playback.position || 0);
     const dur = (snap && snap.duration > 0) ? snap.duration : (stTrack ? stTrack.duration : 0);
-
     dom.timeCur.textContent = formatTime(cur);
     dom.timeDur.textContent = formatTime(dur);
-
     if (!ui.isSeeking) {
       dom.seekBar.value = dur > 0 ? String(Math.round((cur / dur) * 1000)) : '0';
     }
@@ -196,12 +183,10 @@
           `<option value="${p.id}">${escapeHtml(p.name)}</option>`
         ).join('')
       : '';
-
     const prefix = showNum && t.trackNumber > 0 ? `${String(t.trackNumber).padStart(2, '0')}. ` : '';
     const subParts = [t.artist];
     if (t.album && t.album !== 'Без альбома') subParts.push(t.album);
     if (t.duration > 0) subParts.push(formatTime(t.duration));
-
     return `
       <div class="row-item ${t.id === curId ? 'is-playing' : ''}">
         <div class="row-main" data-action="${playAction}" data-index="${idx}" ${extraAttr}>
@@ -219,7 +204,14 @@
 
   function renderTracksView(st) {
     if (st.trackOrder.length === 0) {
-      dom.view.innerHTML = `<div class="empty-note">База пуста. Открой поиск сверху — там загрузка музыки и импорт с телефона.</div>`;
+      dom.view.innerHTML = `
+        <div class="empty-note">
+          База пуста. Открой поиск сверху, чтобы скачать музыку, или импортируй файлы с устройства.
+          <div style="margin-top:14px;">
+            <button class="btn btn--sm btn--primary" data-action="import-local">+ Локальные файлы</button>
+          </div>
+        </div>
+      `;
       return;
     }
 
@@ -230,7 +222,6 @@
         const listHtml = alb.trackIds.map((id, idx) =>
           buildTrackRowHtml(st.tracks[id], idx, st, 'play-lib-album', `data-key="${encodeURIComponent(alb.key)}"`, true)
         ).join('');
-
         dom.view.innerHTML = `
           <div class="section-bar">
             <button class="btn btn--sm" data-action="lib-back-album">← Назад</button>
@@ -259,11 +250,9 @@
             </div>
           </div>
         `).join('');
-
         const tracksHtml = artistEntry.trackIds.map((id, idx) =>
           buildTrackRowHtml(st.tracks[id], idx, st, 'play-lib-artist', `data-artist="${encodeURIComponent(ui.libArtist)}"`, false)
         ).join('');
-
         dom.view.innerHTML = `
           <div class="section-bar">
             <button class="btn btn--sm" data-action="lib-back-artist">← Авторы</button>
@@ -281,7 +270,6 @@
     }
 
     const head = renderTracksSubtabs();
-
     if (ui.tracksMode === 'artists' && typeof Shard.Store.getArtistsIndex === 'function') {
       const artists = Shard.Store.getArtistsIndex();
       const html = artists.map((a) => `
@@ -325,12 +313,8 @@
   // --- ЭКРАН ПОИСКА И ЗАГРУЗКИ ---
   function dlButtonHtml(remoteId, actionAttr) {
     const status = Shard.Net ? Shard.Net.isQueuedOrSaved(remoteId) : null;
-    if (status === 'saved') {
-      return `<button class="btn btn--sm btn--muted" disabled>✓</button>`;
-    }
-    if (status === 'queued') {
-      return `<button class="btn btn--sm btn--muted" disabled>...</button>`;
-    }
+    if (status === 'saved') return `<button class="btn btn--sm btn--muted" disabled>✓</button>`;
+    if (status === 'queued') return `<button class="btn btn--sm btn--muted" disabled>...</button>`;
     return `<button class="btn btn--sm" ${actionAttr}>↓</button>`;
   }
 
@@ -340,7 +324,6 @@
     const dlAllBtn = notSavedCount > 0
       ? `<button class="btn btn--sm btn--primary" data-action="dl-current-album">Скачать (${notSavedCount})</button>`
       : `<button class="btn btn--sm btn--muted" disabled>В базе</button>`;
-
     const listHtml = alb.tracks.length
       ? alb.tracks.map((t, idx) => `
           <div class="row-item">
@@ -354,7 +337,6 @@
           </div>
         `).join('')
       : `<div class="empty-note">В этом релизе нет доступных треков.</div>`;
-
     dom.view.innerHTML = `
       <div class="section-bar">
         <button class="btn btn--sm" data-action="remote-back">← Назад</button>
@@ -370,7 +352,6 @@
     const view = ui.remoteView;
     const art = view.data;
     const sel = view.selectedIds;
-
     const batchControls = view.selectMode
       ? `
         <div class="batch-bar">
@@ -382,13 +363,12 @@
         </div>
       `
       : '';
-
     const albumsHtml = art.albums.length
       ? art.albums.map((alb, idx) => {
           const checked = sel.has(alb.id) ? 'checked' : '';
           return `
             <div class="row-item">
-              ${view.selectMode ? `<input class="row-check" type="checkbox" data-action="artist-check-alb" data-id="${alb.id}" ${checked}>` : ''}
+              ${view.selectMode ? `<input class="row-check" type="checkbox" data-action="artist-check-alb" data-id="${escapeHtml(alb.id)}" ${checked}>` : ''}
               <div class="row-main" data-action="open-remote-album" data-source="artist" data-idx="${idx}">
                 <div class="row-title">${escapeHtml(alb.title)}</div>
                 <div class="row-sub">${alb.count ? `Треков: ${alb.count}` : 'Релиз / Альбом'}</div>
@@ -402,7 +382,6 @@
           `;
         }).join('')
       : `<div class="row-sub">Альбомы не найдены.</div>`;
-
     const tracksHtml = art.tracks.length
       ? art.tracks.map((t, idx) => `
           <div class="row-item">
@@ -416,7 +395,6 @@
           </div>
         `).join('')
       : '';
-
     dom.view.innerHTML = `
       <div class="section-bar">
         <button class="btn btn--sm" data-action="remote-back">← Назад</button>
@@ -426,7 +404,7 @@
       ${batchControls}
       <div class="sub-heading">Альбомы и релизы (${art.albums.length})</div>
       <div class="list">${albumsHtml}</div>
-      ${tracksHtml ? `<div class="sub-heading">Популярные треки (${art.tracks.length})</div><div class="list">${tracksHtml}</div>` : ''}
+      ${tracksHtml ? `<div class="sub-heading">Треки (${art.tracks.length})</div><div class="list">${tracksHtml}</div>` : ''}
     `;
   }
 
@@ -441,22 +419,19 @@
         return;
       }
     }
-
     const settings = st.settings || {};
     const wifiChecked = settings.wifiOnly !== false ? 'checked' : '';
     const mirrorHost = Shard.Net
       ? Shard.Net.getActiveMirror().replace(/^https?:\/\//, '')
       : 'net.js не загружен';
-
     const ytLogged = Shard.Bridge.isYtLoggedIn();
     const ytAuthBtn = Shard.Bridge.env.runtime === 'android-bridge'
       ? `<button type="button" class="mirror-pill" data-action="yt-auth" style="${ytLogged ? 'color:#fff;border-color:#fff;' : ''}">${ytLogged ? 'YT: OK ×' : 'Вход YT'}</button>`
       : '';
-
     const mirrorFormHtml = ui.showMirrorForm
       ? `
         <form class="inline-row" id="form-mirror">
-          <input class="input" id="input-mirror" type="url" placeholder="https://api.piped..." value="${escapeHtml(settings.customApi || '')}">
+          <input class="input" id="input-mirror" type="url" placeholder="Пусто = прямой NewPipe" value="${escapeHtml(settings.customApi || '')}">
           <button class="btn btn--sm btn--primary" type="submit">OK</button>
         </form>
       `
@@ -472,7 +447,6 @@
         ? `<button class="btn" data-action="search-more" ${ui.searchLoadingMore ? 'disabled' : ''}>${ui.searchLoadingMore ? 'Подгружаю...' : `Загрузить ещё (показано ${ui.searchResults.length})`}</button>`
         : '';
       const errNote = ui.searchError ? `<div class="row-sub">${escapeHtml(ui.searchError)}</div>` : '';
-
       bodyHtml = `<div class="list">` + ui.searchResults.map((item, idx) => {
         if (item.kind === 'track') {
           return `
@@ -541,7 +515,7 @@
             <span>Только Wi-Fi</span>
           </label>
           ${ytAuthBtn}
-          <button type="button" class="mirror-pill" data-action="toggle-mirror" title="Сменить зеркало API">API: ${escapeHtml(mirrorHost)}</button>
+          <button type="button" class="mirror-pill" data-action="toggle-mirror" title="Источник API">API: ${escapeHtml(mirrorHost)}</button>
         </div>
       </form>
       ${mirrorFormHtml}
@@ -555,7 +529,6 @@
       const pl = st.playlists[ui.openPlaylistId];
       const curId = st.playback.currentTrackId;
       const validIds = pl.trackIds.filter((id) => Boolean(st.tracks[id]));
-
       const listHtml = validIds.length
         ? validIds.map((id, idx) => {
             const t = st.tracks[id];
@@ -572,7 +545,6 @@
             `;
           }).join('')
         : `<div class="empty-note">В плейлисте пока пусто. Добавь треки из вкладки «Треки».</div>`;
-
       dom.view.innerHTML = `
         <div class="section-bar">
           <button class="btn btn--sm" data-action="close-pl">← Назад</button>
@@ -583,10 +555,8 @@
       `;
       return;
     }
-
     ui.openPlaylistId = null;
     const pls = Object.values(st.playlists);
-
     const listHtml = pls.length
       ? pls.map((pl) => `
           <div class="row-item">
@@ -601,7 +571,6 @@
           </div>
         `).join('')
       : `<div class="empty-note">Плейлистов ещё нет.</div>`;
-
     dom.view.innerHTML = `
       <form class="inline-form" id="form-new-pl">
         <div class="inline-row">
@@ -616,7 +585,6 @@
   function renderCombosView(st) {
     const pls = Object.values(st.playlists);
     const combos = Object.values(st.combinations);
-
     const formHtml = pls.length > 0
       ? `
         <form class="inline-form" id="form-new-combo">
@@ -635,15 +603,10 @@
         </form>
       `
       : `<div class="inline-form"><div class="row-sub">Сначала создай хотя бы один плейлист, чтобы собирать комбинации.</div></div>`;
-
     const listHtml = combos.length
       ? combos.map((c) => {
           const mergedIds = Shard.Store.getCombinationTrackIds(c.id);
-          const names = c.playlistIds
-            .map((id) => st.playlists[id]?.name)
-            .filter(Boolean)
-            .join(' + ');
-
+          const names = c.playlistIds.map((id) => st.playlists[id]?.name).filter(Boolean).join(' + ');
           return `
             <div class="row-item">
               <div class="row-main" data-action="play-combo" data-combo="${c.id}">
@@ -658,7 +621,6 @@
           `;
         }).join('')
       : `<div class="empty-note">Комбинаций пока нет.</div>`;
-
     dom.view.innerHTML = `${formHtml}<div class="list">${listHtml}</div>`;
   }
 
@@ -668,7 +630,6 @@
       dom.view.innerHTML = `<div class="empty-note">Очередь пуста.</div>`;
       return;
     }
-
     const listHtml = pb.queue.map((id, idx) => {
       const t = st.tracks[id];
       if (!t) return '';
@@ -685,7 +646,6 @@
         </div>
       `;
     }).join('');
-
     dom.view.innerHTML = `
       <div class="section-bar">
         <span class="section-title">Источник: ${pb.sourceType.toUpperCase()} (${pb.queue.length})</span>
@@ -701,12 +661,10 @@
     dom.navTabs.querySelectorAll('.tab').forEach((btn) => {
       btn.classList.toggle('is-active', !ui.searchOpen && btn.dataset.tab === ui.activeTab);
     });
-
     if (ui.searchOpen) {
       renderSearchView(st);
       return;
     }
-
     if (ui.activeTab === 'tracks') renderTracksView(st);
     else if (ui.activeTab === 'playlists') renderPlaylistsView(st);
     else if (ui.activeTab === 'combos') renderCombosView(st);
@@ -730,14 +688,12 @@
       renderActiveTab();
       return;
     }
-
     ui.remoteView = null;
     ui.searchLoading = true;
     ui.searchLoadingMore = false;
     ui.searchError = '';
     ui.searchNextPage = null;
     renderActiveTab();
-
     try {
       const res = await Shard.Net.search(q, ui.searchTab);
       ui.searchResults = res.items || [];
@@ -758,7 +714,6 @@
     ui.searchLoadingMore = true;
     ui.searchError = '';
     renderActiveTab();
-
     try {
       const res = await Shard.Net.searchNextPage({
         query: ui.searchQuery.trim(),
@@ -767,7 +722,6 @@
         mirror: ui.searchMirror,
         nextpage: ui.searchNextPage
       });
-
       const seen = new Set(ui.searchResults.map((x) => x.remoteId || x.id));
       (res.items || []).forEach((it) => {
         const key = it.remoteId || it.id;
@@ -790,7 +744,6 @@
     ui.searchError = '';
     ui.remoteView = null;
     renderActiveTab();
-
     try {
       const data = await Shard.Net.fetchAlbum(albMeta.id, albMeta.title, albMeta.artist);
       ui.remoteView = { type: 'album', data, fromArtist: fromArtistView };
@@ -808,7 +761,6 @@
     ui.searchError = '';
     ui.remoteView = null;
     renderActiveTab();
-
     try {
       const data = await Shard.Net.fetchArtist(artMeta.id, artMeta.name);
       ui.remoteView = {
@@ -825,16 +777,58 @@
     }
   }
 
+  // --- КНОПКА «НАЗАД» ANDROID ---
+  global.handleAndroidBack = () => {
+    if (dom.shell.hidden) return false;
+    if (ui.searchOpen) {
+      if (ui.remoteView) {
+        ui.remoteView = (ui.remoteView.type === 'album' && ui.remoteView.fromArtist)
+          ? ui.remoteView.fromArtist
+          : null;
+        renderActiveTab();
+        return true;
+      }
+      if (ui.showMirrorForm) {
+        ui.showMirrorForm = false;
+        renderActiveTab();
+        return true;
+      }
+      ui.searchOpen = false;
+      renderActiveTab();
+      return true;
+    }
+    if (ui.activeTab === 'tracks') {
+      if (ui.libAlbumKey) {
+        ui.libAlbumKey = null;
+        renderActiveTab();
+        return true;
+      }
+      if (ui.libArtist) {
+        ui.libArtist = null;
+        renderActiveTab();
+        return true;
+      }
+      return false;
+    }
+    if (ui.activeTab === 'playlists' && ui.openPlaylistId) {
+      ui.openPlaylistId = null;
+      renderActiveTab();
+      return true;
+    }
+    ui.activeTab = 'tracks';
+    renderActiveTab();
+    return true;
+  };
+
   // --- ОБРАБОТЧИКИ СОБЫТИЙ ---
   function bindEvents() {
     global.addEventListener('error', (e) => {
-      showRuntimeError(e.message || 'JS error');
+      showRuntimeMessage('ERR: ' + (e.message || 'JS error'));
     });
     global.addEventListener('unhandledrejection', (e) => {
       const r = e.reason;
-      showRuntimeError(r && r.message ? r.message : String(r));
+      showRuntimeMessage('ERR: ' + (r && r.message ? r.message : String(r)));
     });
-
     global.onShardYtAuthChanged = () => {
       if (!dom.shell.hidden && ui.searchOpen) {
         renderActiveTab();
@@ -842,13 +836,11 @@
     };
 
     dom.btnEnterTest.addEventListener('click', enterPlayer);
-
     dom.btnNukeCache.addEventListener('click', async () => {
       await Shard.Bridge.nukeAll();
       Shard.Store.resetMemory();
       renderGateInfo();
     });
-
     dom.btnSearch.addEventListener('click', () => {
       ui.searchOpen = !ui.searchOpen;
       renderActiveTab();
@@ -857,7 +849,6 @@
         if (inp) inp.focus();
       }
     });
-
     dom.fileInput.addEventListener('change', async (e) => {
       const files = e.target.files;
       if (!files || !files.length) return;
@@ -867,7 +858,6 @@
       ui.activeTab = 'tracks';
       renderActiveTab();
     });
-
     dom.navTabs.addEventListener('click', (e) => {
       const btn = e.target.closest('.tab');
       if (!btn) return;
@@ -876,23 +866,18 @@
       if (ui.activeTab !== 'playlists') ui.openPlaylistId = null;
       renderActiveTab();
     });
-
     dom.btnDlToggle.addEventListener('click', () => Shard.Net && Shard.Net.togglePause());
     dom.btnDlCancel.addEventListener('click', () => Shard.Net && Shard.Net.cancelDownloads());
 
     dom.view.addEventListener('click', async (e) => {
       const el = e.target.closest('[data-action]');
       if (!el) return;
-
       const action = el.dataset.action;
       const st = Shard.Store.getState();
 
       if (action === 'yt-auth') {
-        if (Shard.Bridge.isYtLoggedIn()) {
-          Shard.Bridge.logoutYt();
-        } else {
-          Shard.Bridge.openYtLogin();
-        }
+        if (Shard.Bridge.isYtLoggedIn()) Shard.Bridge.logoutYt();
+        else Shard.Bridge.openYtLogin();
       } else if (action === 'tracks-mode') {
         ui.tracksMode = el.dataset.mode;
         ui.libArtist = null;
@@ -923,11 +908,26 @@
         if (!alb) return;
         const id = Shard.Store.setQueue(alb.trackIds, Number(el.dataset.index) || 0, 'album', key);
         if (id) await Shard.Audio.loadTrack(id, { autoplay: true });
-
       } else if (action === 'import-local') {
         if (Shard.Bridge.env.isNative) {
-          const tracks = await Shard.Bridge.scanNativeLibrary();
-          if (tracks.length) Shard.Store.addTracks(tracks);
+          el.disabled = true;
+          el.textContent = 'Сканирую...';
+          try {
+            const tracks = await Shard.Bridge.scanNativeLibrary();
+            if (tracks.length) {
+              const added = Shard.Store.addTracks(tracks);
+              ui.searchOpen = false;
+              ui.activeTab = 'tracks';
+              renderActiveTab();
+              showRuntimeMessage(`Найдено треков: ${tracks.length} (новых: ${added})`);
+            } else {
+              showRuntimeMessage('На устройстве не найдено аудиофайлов');
+              renderActiveTab();
+            }
+          } catch (err) {
+            showRuntimeMessage(err && err.message ? err.message : 'Ошибка сканирования');
+            renderActiveTab();
+          }
           return;
         }
         dom.fileInput.value = '';
@@ -1018,7 +1018,6 @@
           renderActiveTab();
           Shard.Net.enqueueAlbumsBatch(chosen);
         }
-
       } else if (action === 'play-all') {
         const idx = Number(el.dataset.index);
         const id = Shard.Store.setQueue(st.trackOrder, idx, 'all', null);
@@ -1072,7 +1071,6 @@
         }
         return;
       }
-
       if (e.target.dataset.action === 'artist-check-alb' && ui.remoteView?.type === 'artist') {
         const id = e.target.dataset.id;
         if (e.target.checked) ui.remoteView.selectedIds.add(id);
@@ -1080,7 +1078,6 @@
         renderActiveTab();
         return;
       }
-
       const sel = e.target.closest('select[data-action="add-to-pl"]');
       if (sel && sel.value) {
         Shard.Store.addTrackToPlaylist(sel.value, sel.dataset.id);
@@ -1133,7 +1130,7 @@
       if (dom.shell.hidden) return;
       if (reason === 'track:meta') {
         renderDockTime(Shard.Audio.getSnapshot());
-        if (!ui.searchOpen && ui.activeTab === 'tracks') renderActiveTab();
+        if (!ui.searchOpen && ui.activeTab === 'tracks' && !isEditingInput()) renderActiveTab();
         return;
       }
       if (reason === 'playback:mode') {
@@ -1145,17 +1142,23 @@
         renderDownloadBar();
         return;
       }
-      const typingSearch = document.activeElement && document.activeElement.id === 'input-search';
-      if (!typingSearch) renderActiveTab();
+      if (!isEditingInput()) renderActiveTab();
       renderDockMeta();
     });
 
     if (Shard.Net) {
-      Shard.Net.subscribe(() => {
+      Shard.Net.subscribe((snap) => {
         if (dom.shell.hidden) return;
         renderDownloadBar();
-        const typingSearch = document.activeElement && document.activeElement.id === 'input-search';
-        if (ui.searchOpen && !typingSearch) renderActiveTab();
+        const sig = `${snap.done}:${snap.failed}:${snap.pending}`;
+        if (sig !== ui.lastDlRenderSig) {
+          ui.lastDlRenderSig = sig;
+          if (ui.searchOpen && !isEditingInput()) {
+            const prevScroll = dom.view.scrollTop;
+            renderActiveTab();
+            dom.view.scrollTop = prevScroll;
+          }
+        }
       });
     }
 
@@ -1174,16 +1177,13 @@
   async function boot() {
     cacheDom();
     bindEvents();
-
     try {
       await Shard.Bridge.init();
       await Shard.Store.init();
     } catch (err) {
-      showRuntimeError(err && err.message ? err.message : String(err));
+      showRuntimeMessage('ERR: ' + (err && err.message ? err.message : String(err)));
     }
-
     Shard.Audio.init();
-
     if (Shard.Bridge.env.isNative) {
       enterPlayer();
     } else {
