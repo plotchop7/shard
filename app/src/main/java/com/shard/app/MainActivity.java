@@ -3,10 +3,10 @@ package com.shard.app;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.Dialog;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -14,8 +14,10 @@ import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.media.AudioManager;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaMuxer;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -27,23 +29,22 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.util.Base64;
-import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsetsController;
-import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
-import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+
+import okhttp3.Call;
+import okhttp3.OkHttpClient;
+import okhttp3.RequestBody;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -66,12 +67,13 @@ import org.schabi.newpipe.extractor.playlist.PlaylistInfo;
 import org.schabi.newpipe.extractor.playlist.PlaylistInfoItem;
 import org.schabi.newpipe.extractor.search.SearchInfo;
 import org.schabi.newpipe.extractor.stream.AudioStream;
+import org.schabi.newpipe.extractor.stream.DeliveryMethod;
 import org.schabi.newpipe.extractor.stream.StreamInfo;
 import org.schabi.newpipe.extractor.stream.StreamInfoItem;
+import org.schabi.newpipe.extractor.stream.StreamType;
 import org.schabi.newpipe.extractor.stream.VideoStream;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
@@ -82,14 +84,12 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.net.HttpURLConnection;
-import java.net.SocketTimeoutException;
-import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -99,18 +99,19 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
     private static final String VIRTUAL_HOST = "shard.local";
     private static final int REQ_AUDIO_PERM = 1001;
-    private static final int CHUNK_SIZE = 512 * 1024;
-    private static final String NP_USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
-    private static final String LOGIN_USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36";
+    private static final int CHUNK_SIZE = 1024 * 1024; // 1 МБ на чанк
+    private static final int MUXER_BUFFER_SIZE = 1024 * 1024;
+    private static final String USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
     private static final Pattern PAT_VIDEO_ID = Pattern.compile("(?:[?&]v=|youtu\\.be/|/shorts/)([A-Za-z0-9_-]{11})");
     private static final Pattern PAT_PLAYLIST_ID = Pattern.compile("[?&]list=([A-Za-z0-9_-]+)");
@@ -120,13 +121,20 @@ public class MainActivity extends Activity {
 
     private static volatile boolean newPipeInitialized = false;
 
+    private final OkHttpClient httpClient = new OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build();
+
     private WebView webView;
-    private Dialog loginDialog;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private final AtomicInteger downloadGen = new AtomicInteger(0);
+    private final AtomicReference<Call> activeDownloadCall = new AtomicReference<>(null);
     private boolean noisyRegistered = false;
-    private volatile String cachedVisitorData = null;
 
     private static final class SearchPageState {
         final SearchQueryHandler handler;
@@ -137,6 +145,36 @@ public class MainActivity extends Activity {
             this.handler = handler;
             this.nextPage = nextPage;
             this.kind = kind;
+        }
+    }
+
+    private static final class StreamCandidate {
+        final String url;
+        final boolean isOpus;
+        final int bitrate;
+
+        StreamCandidate(String url, boolean isOpus, int bitrate) {
+            this.url = url;
+            this.isOpus = isOpus;
+            this.bitrate = bitrate;
+        }
+    }
+
+    private static final class SavedAsset {
+        final String nativePath;
+        final String relPath;
+        final String folderPath;
+        final String fileName;
+        final String mime;
+        final long size;
+
+        SavedAsset(String nativePath, String relPath, String folderPath, String fileName, String mime, long size) {
+            this.nativePath = nativePath;
+            this.relPath = relPath;
+            this.folderPath = folderPath;
+            this.fileName = fileName;
+            this.mime = mime;
+            this.size = size;
         }
     }
 
@@ -235,10 +273,6 @@ public class MainActivity extends Activity {
                     registerReceiver(noisyReceiver, noisyFilter);
                 }
                 noisyRegistered = true;
-            } catch (Throwable ignored) {
-            }
-            try {
-                CookieManager.getInstance().setAcceptCookie(true);
             } catch (Throwable ignored) {
             }
 
@@ -386,306 +420,71 @@ public class MainActivity extends Activity {
         return m.find() ? m.group(1) : null;
     }
 
-    // --- АВТОРИЗАЦИЯ В YOUTUBE ---
-
-    private String getYouTubeCookies() {
-        try {
-            CookieManager cm = CookieManager.getInstance();
-            String c1 = cm.getCookie("https://www.youtube.com");
-            String c2 = cm.getCookie("https://m.youtube.com");
-            if (c1 != null && !c1.isEmpty()) return c1;
-            if (c2 != null && !c2.isEmpty()) return c2;
-        } catch (Throwable ignored) {
-        }
-        return "";
-    }
-
-    private String extractCookieValue(String cookieHeader, String key) {
-        if (cookieHeader == null || cookieHeader.isEmpty()) return "";
-        String[] parts = cookieHeader.split(";");
-        for (String p : parts) {
-            String trimmed = p.trim();
-            int eq = trimmed.indexOf('=');
-            if (eq > 0 && trimmed.substring(0, eq).trim().equals(key)) {
-                return trimmed.substring(eq + 1).trim();
-            }
-        }
-        return "";
-    }
-
-    private boolean isYtLoggedInInternal() {
-        String cookies = getYouTubeCookies();
-        if (cookies.isEmpty()) return false;
-        return !extractCookieValue(cookies, "SAPISID").isEmpty()
-                || !extractCookieValue(cookies, "__Secure-3PAPISID").isEmpty();
-    }
-
-    private String buildSapisidHash(String cookieHeader, String origin) {
-        String sapisid = extractCookieValue(cookieHeader, "SAPISID");
-        if (sapisid.isEmpty()) {
-            sapisid = extractCookieValue(cookieHeader, "__Secure-3PAPISID");
-        }
-        if (sapisid.isEmpty()) return null;
-        try {
-            long ts = System.currentTimeMillis() / 1000L;
-            String input = ts + " " + sapisid + " " + origin;
-            MessageDigest md = MessageDigest.getInstance("SHA-1");
-            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder();
-            for (byte b : digest) {
-                hex.append(String.format("%02x", b & 0xff));
-            }
-            return "SAPISIDHASH " + ts + "_" + hex;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private void openYtLoginDialog() {
-        if (loginDialog != null && loginDialog.isShowing()) return;
-        Dialog dlg = new Dialog(this, android.R.style.Theme_Black_NoTitleBar);
-        loginDialog = dlg;
-
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.BLACK);
-
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(Color.BLACK);
-        bar.setPadding(28, 24, 20, 24);
-
-        TextView title = new TextView(this);
-        title.setText("ВХОД YOUTUBE");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(14);
-        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        bar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        Button doneBtn = new Button(this);
-        doneBtn.setText("ГОТОВО");
-        doneBtn.setTextColor(Color.BLACK);
-        doneBtn.setBackgroundColor(Color.WHITE);
-        doneBtn.setTextSize(12);
-        doneBtn.setPadding(28, 10, 28, 10);
-        doneBtn.setOnClickListener(v -> dlg.dismiss());
-        bar.addView(doneBtn);
-
-        View divider = new View(this);
-        divider.setBackgroundColor(Color.rgb(34, 34, 34));
-
-        WebView loginWv = new WebView(this);
-        loginWv.setBackgroundColor(Color.BLACK);
-        WebSettings s = loginWv.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setDatabaseEnabled(true);
-        s.setUserAgentString(LOGIN_USER_AGENT);
-
-        CookieManager cm = CookieManager.getInstance();
-        cm.setAcceptCookie(true);
-        cm.setAcceptThirdPartyCookies(loginWv, true);
-
-        loginWv.setWebViewClient(new WebViewClient() {
-            @Override
-            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return false;
-            }
-
-            @Override
-            public void onPageFinished(WebView view, String url) {
-                super.onPageFinished(view, url);
-                try {
-                    CookieManager.getInstance().flush();
-                } catch (Throwable ignored) {
-                }
-                if (url != null && url.contains("youtube.com") && !url.contains("accounts.google.com")) {
-                    if (isYtLoggedInInternal()) {
-                        dlg.dismiss();
-                    }
-                }
-            }
-        });
-
-        root.addView(bar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        root.addView(divider, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 2));
-        root.addView(loginWv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        dlg.setContentView(root);
-        dlg.setOnDismissListener(d -> {
-            try {
-                CookieManager.getInstance().flush();
-            } catch (Throwable ignored) {
-            }
-            try {
-                loginWv.destroy();
-            } catch (Throwable ignored) {
-            }
-            loginDialog = null;
-            boolean logged = isYtLoggedInInternal();
-            evalJs("window.onShardYtAuthChanged && window.onShardYtAuthChanged(" + logged + ")");
-        });
-        dlg.show();
-        loginWv.loadUrl("https://m.youtube.com/");
-    }
-
-    private void logoutYtInternal() {
-        try {
-            CookieManager cm = CookieManager.getInstance();
-            cm.removeAllCookies(val -> {
-                try {
-                    cm.flush();
-                } catch (Throwable ignored) {
-                }
-                evalJs("window.onShardYtAuthChanged && window.onShardYtAuthChanged(false)");
-            });
-        } catch (Throwable ignored) {
-            evalJs("window.onShardYtAuthChanged && window.onShardYtAuthChanged(false)");
-        }
-    }
-
-    // --- NEWPIPE EXTRACTOR ---
+    // --- NEWPIPE EXTRACTOR НА OKHTTP (СТРОГО АНОНИМНО) ---
 
     private synchronized void ensureNewPipeInit() {
         if (newPipeInitialized) return;
-        NewPipe.init(new ShardNewPipeDownloader());
+        NewPipe.init(new OkHttpNewPipeDownloader(httpClient));
         newPipeInitialized = true;
     }
 
-    private class ShardNewPipeDownloader extends Downloader {
+    private static final class OkHttpNewPipeDownloader extends Downloader {
+        private final OkHttpClient client;
+
+        OkHttpNewPipeDownloader(OkHttpClient client) {
+            this.client = client;
+        }
+
         @Override
         public Response execute(Request request) throws IOException, ReCaptchaException {
-            String method = request.httpMethod();
-            String currentUrl = request.url();
+            okhttp3.Request.Builder builder = new okhttp3.Request.Builder().url(request.url());
+            boolean hasUa = false;
             Map<String, List<String>> reqHeaders = request.headers();
-            byte[] body = request.dataToSend();
-            HttpURLConnection conn = null;
-            try {
-                int status = -1;
-                String latestUrl = currentUrl;
-                for (int i = 0; i < 6; i++) {
-                    URL urlObj = new URL(currentUrl);
-                    conn = (HttpURLConnection) urlObj.openConnection();
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(10000);
-                    conn.setReadTimeout(18000);
-                    conn.setRequestMethod(method);
-
-                    boolean hasUa = false;
-                    String ytClientName = "";
-                    String existingCookie = "";
-                    if (reqHeaders != null) {
-                        for (Map.Entry<String, List<String>> entry : reqHeaders.entrySet()) {
-                            String k = entry.getKey();
-                            if (k == null || k.equalsIgnoreCase("Accept-Encoding")) continue;
-                            List<String> vals = entry.getValue();
-                            if (vals == null || vals.isEmpty()) continue;
-                            if (k.equalsIgnoreCase("User-Agent")) hasUa = true;
-                            if (k.equalsIgnoreCase("X-YouTube-Client-Name")) ytClientName = vals.get(0);
-                            if (k.equalsIgnoreCase("Cookie")) {
-                                StringBuilder cb = new StringBuilder();
-                                for (String v : vals) {
-                                    if (cb.length() > 0) cb.append("; ");
-                                    cb.append(v);
-                                }
-                                existingCookie = cb.toString();
-                                continue;
-                            }
-                            for (String v : vals) {
-                                conn.addRequestProperty(k, v);
-                            }
-                        }
-                    }
-                    if (!hasUa) {
-                        conn.setRequestProperty("User-Agent", NP_USER_AGENT);
-                    }
-
-                    String host = urlObj.getHost() != null ? urlObj.getHost().toLowerCase() : "";
-                    boolean isYtDomain = host.equals("youtube.com") || host.endsWith(".youtube.com");
-                    boolean isWebClient = ytClientName.isEmpty()
-                            || "1".equals(ytClientName)
-                            || "2".equals(ytClientName)
-                            || "67".equals(ytClientName);
-
-                    if (isYtDomain && isWebClient && isYtLoggedInInternal()) {
-                        String ytCookies = getYouTubeCookies();
-                        String mergedCookie = existingCookie.isEmpty()
-                                ? ytCookies
-                                : (ytCookies + "; " + existingCookie);
-                        conn.setRequestProperty("Cookie", mergedCookie);
-                        String origin = host.contains("music.youtube.com")
-                                ? "https://music.youtube.com"
-                                : "https://www.youtube.com";
-                        String auth = buildSapisidHash(ytCookies, origin);
-                        if (auth != null) {
-                            conn.setRequestProperty("Authorization", auth);
-                            conn.setRequestProperty("Origin", origin);
-                            conn.setRequestProperty("X-Origin", origin);
-                            conn.setRequestProperty("X-Goog-AuthUser", "0");
-                        }
-                    } else if (!existingCookie.isEmpty()) {
-                        conn.setRequestProperty("Cookie", existingCookie);
-                    }
-
-                    if (body != null && body.length > 0
-                            && ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method))) {
-                        conn.setDoOutput(true);
-                        try (OutputStream os = conn.getOutputStream()) {
-                            os.write(body);
-                        }
-                    }
-
-                    status = conn.getResponseCode();
-                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-                        String loc = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        conn = null;
-                        if (loc == null || loc.isEmpty()) break;
-                        currentUrl = new URL(urlObj, loc).toString();
-                        latestUrl = currentUrl;
-                        if (status == 303) {
-                            method = "GET";
-                            body = null;
-                        }
-                        continue;
-                    }
-                    break;
-                }
-                if (conn == null) {
-                    throw new IOException("Redirect failed");
-                }
-                if (status == 429) {
-                    throw new ReCaptchaException("reCaptcha Challenge requested", latestUrl);
-                }
-                String reason = conn.getResponseMessage();
-                if (reason == null) reason = "";
-                InputStream is = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                String respBody = readAllUtf8(is);
-                Map<String, List<String>> cleanHeaders = new HashMap<>();
-                Map<String, List<String>> rawHeaders = conn.getHeaderFields();
-                if (rawHeaders != null) {
-                    for (Map.Entry<String, List<String>> e : rawHeaders.entrySet()) {
-                        if (e.getKey() != null && e.getValue() != null) {
-                            cleanHeaders.put(e.getKey(), new ArrayList<>(e.getValue()));
-                        }
-                    }
-                }
-                return new Response(status, reason, cleanHeaders, respBody, latestUrl);
-            } finally {
-                if (conn != null) {
-                    try {
-                        conn.disconnect();
-                    } catch (Exception ignored) {
+            if (reqHeaders != null) {
+                for (Map.Entry<String, List<String>> entry : reqHeaders.entrySet()) {
+                    String name = entry.getKey();
+                    if (name == null || name.equalsIgnoreCase("Accept-Encoding")) continue;
+                    List<String> values = entry.getValue();
+                    if (values == null || values.isEmpty()) continue;
+                    if (name.equalsIgnoreCase("User-Agent")) hasUa = true;
+                    builder.removeHeader(name);
+                    for (String val : values) {
+                        builder.addHeader(name, val);
                     }
                 }
             }
+            if (!hasUa) {
+                builder.header("User-Agent", USER_AGENT);
+            }
+
+            String method = request.httpMethod();
+            byte[] data = request.dataToSend();
+            RequestBody body = null;
+            if ("POST".equalsIgnoreCase(method)
+                    || "PUT".equalsIgnoreCase(method)
+                    || "PATCH".equalsIgnoreCase(method)) {
+                body = RequestBody.create(data != null ? data : new byte[0], null);
+            }
+            builder.method(method, body);
+
+            try (okhttp3.Response resp = client.newCall(builder.build()).execute()) {
+                String latestUrl = resp.request().url().toString();
+                if (resp.code() == 429) {
+                    throw new ReCaptchaException("reCaptcha Challenge requested", latestUrl);
+                }
+                String bodyStr = resp.body() != null ? resp.body().string() : "";
+                return new Response(
+                        resp.code(),
+                        resp.message(),
+                        resp.headers().toMultimap(),
+                        bodyStr,
+                        latestUrl
+                );
+            }
         }
     }
+
+    // --- ПОИСК, АЛЬБОМЫ, АВТОРЫ ---
 
     private JSONArray mapSearchInfoItems(List<InfoItem> rawItems, String kind) throws Exception {
         JSONArray out = new JSONArray();
@@ -696,6 +495,11 @@ public class MainActivity extends Activity {
             if (item == null) continue;
             if ("tracks".equals(kind) && item instanceof StreamInfoItem) {
                 StreamInfoItem s = (StreamInfoItem) item;
+                if (s.getStreamType() == StreamType.LIVE_STREAM
+                        || s.getStreamType() == StreamType.AUDIO_LIVE_STREAM
+                        || s.getDuration() <= 0) {
+                    continue;
+                }
                 String vid = extractVideoId(s.getUrl());
                 if (vid == null || !seen.add(vid)) continue;
                 JSONObject o = new JSONObject();
@@ -704,7 +508,7 @@ public class MainActivity extends Activity {
                 o.put("title", s.getName() != null ? s.getName().trim() : "Без названия");
                 o.put("artist", cleanArtistName(s.getUploaderName()));
                 o.put("album", "Синглы");
-                o.put("duration", s.getDuration() > 0 ? s.getDuration() : 0);
+                o.put("duration", s.getDuration());
                 out.put(o);
             } else if ("albums".equals(kind) && item instanceof PlaylistInfoItem) {
                 PlaylistInfoItem p = (PlaylistInfoItem) item;
@@ -771,15 +575,12 @@ public class MainActivity extends Activity {
                         break;
                     }
                 } catch (Exception e) {
-                    lastErr = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                    lastErr = safeMsg(e);
                 }
             }
 
             if (mapped.length() == 0 && lastErr != null) {
-                JSONObject err = new JSONObject();
-                err.put("ok", false);
-                err.put("error", "Поиск YouTube: " + lastErr);
-                return jsonResponse(502, err.toString());
+                return errorJson(502, "Поиск YouTube: " + lastErr);
             }
 
             String token = null;
@@ -946,6 +747,7 @@ public class MainActivity extends Activity {
                                 albums.put(a);
                             } else if (it instanceof StreamInfoItem && tracks.length() < 40) {
                                 StreamInfoItem s = (StreamInfoItem) it;
+                                if (s.getDuration() <= 0) continue;
                                 String vid = extractVideoId(s.getUrl());
                                 if (vid == null || !seenTracks.add(vid)) continue;
                                 JSONObject tr = new JSONObject();
@@ -954,7 +756,7 @@ public class MainActivity extends Activity {
                                 tr.put("artist", artistName);
                                 tr.put("album", "Синглы");
                                 tr.put("trackNumber", 0);
-                                tr.put("duration", s.getDuration() > 0 ? s.getDuration() : 0);
+                                tr.put("duration", s.getDuration());
                                 tracks.put(tr);
                             }
                         }
@@ -1003,254 +805,85 @@ public class MainActivity extends Activity {
         }
     }
 
-    private JSONObject extractViaNewPipe(String videoId) throws Exception {
-        ensureNewPipeInit();
-        String watchUrl = "https://www.youtube.com/watch?v=" + videoId;
-        StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl);
+    // --- ОТБОР ПОТОКОВ, ЧАНК-СКАЧИВАНИЕ, РЕМУКС И ПУБЛИКАЦИЯ ---
 
-        JSONObject bestM4a = null;
-        int bestM4aBr = -1;
-        JSONObject bestOther = null;
-        int bestOtherBr = -1;
+    private List<StreamCandidate> extractStreamCandidates(StreamInfo info) {
+        List<StreamCandidate> m4a = new ArrayList<>();
+        List<StreamCandidate> opus = new ArrayList<>();
+        Set<String> seenUrls = new HashSet<>();
 
         List<AudioStream> audios = info.getAudioStreams();
         if (audios != null) {
             for (AudioStream a : audios) {
                 if (a == null || !a.isUrl()) continue;
+                if (a.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP) continue;
                 String u = a.getContent();
-                if (u == null || u.isEmpty()) continue;
+                if (u == null || u.isEmpty() || !seenUrls.add(u)) continue;
+
                 MediaFormat fmt = a.getFormat();
-                String mime = (fmt != null && fmt.getMimeType() != null) ? fmt.getMimeType() : "audio/mp4";
+                String codec = a.getCodec() != null ? a.getCodec().toLowerCase() : "";
+                String mime = (fmt != null && fmt.getMimeType() != null) ? fmt.getMimeType().toLowerCase() : "";
                 int br = a.getAverageBitrate();
-                JSONObject entry = new JSONObject();
-                entry.put("url", u);
-                entry.put("mime", mime);
-                entry.put("ua", NP_USER_AGENT);
-                entry.put("bitrate", br);
-                if (fmt == MediaFormat.M4A || mime.contains("mp4")) {
-                    if (br > bestM4aBr) {
-                        bestM4aBr = br;
-                        bestM4a = entry;
-                    }
-                } else if (br > bestOtherBr) {
-                    bestOtherBr = br;
-                    bestOther = entry;
+
+                if (fmt == MediaFormat.M4A || mime.contains("mp4") || codec.contains("mp4a")) {
+                    m4a.add(new StreamCandidate(u, false, br));
+                } else if (fmt == MediaFormat.WEBMA_OPUS
+                        || fmt == MediaFormat.OPUS
+                        || codec.contains("opus")
+                        || mime.contains("webm")) {
+                    opus.add(new StreamCandidate(u, true, br));
                 }
             }
         }
 
-        JSONObject fallbackProg = null;
-        if (bestM4a == null && bestOther == null) {
-            List<VideoStream> vids = info.getVideoStreams();
-            if (vids != null) {
-                for (VideoStream v : vids) {
-                    if (v == null || !v.isUrl()) continue;
-                    String u = v.getContent();
-                    if (u == null || u.isEmpty()) continue;
-                    if (v.getFormat() == MediaFormat.MPEG_4) {
-                        fallbackProg = new JSONObject();
-                        fallbackProg.put("url", u);
-                        fallbackProg.put("mime", "audio/mp4");
-                        fallbackProg.put("ua", NP_USER_AGENT);
-                        fallbackProg.put("bitrate", 128000);
-                        break;
-                    }
+        Comparator<StreamCandidate> byBitrateDesc = (a, b) -> Integer.compare(b.bitrate, a.bitrate);
+        Collections.sort(m4a, byBitrateDesc);
+        Collections.sort(opus, byBitrateDesc);
+
+        List<StreamCandidate> ordered = new ArrayList<>(m4a.size() + opus.size() + 2);
+        ordered.addAll(m4a);
+        ordered.addAll(opus);
+
+        // Запасной прогрессивный MP4 (минимальное разрешение), если аудиопотоки закрыты po_token
+        if (ordered.isEmpty() && info.getVideoStreams() != null) {
+            List<VideoStream> vids = new ArrayList<>();
+            for (VideoStream v : info.getVideoStreams()) {
+                if (v == null || !v.isUrl()) continue;
+                if (v.getDeliveryMethod() != DeliveryMethod.PROGRESSIVE_HTTP) continue;
+                if (v.getContent() == null || v.getContent().isEmpty()) continue;
+                if (v.getFormat() == MediaFormat.MPEG_4) vids.add(v);
+            }
+            Collections.sort(vids, (a, b) -> Integer.compare(parseHeight(a.getResolution()), parseHeight(b.getResolution())));
+            for (VideoStream v : vids) {
+                if (seenUrls.add(v.getContent())) {
+                    ordered.add(new StreamCandidate(v.getContent(), false, 128));
                 }
             }
         }
-
-        JSONArray picked = new JSONArray();
-        if (bestM4a != null) picked.put(bestM4a);
-        if (bestOther != null) picked.put(bestOther);
-        if (fallbackProg != null) picked.put(fallbackProg);
-        if (picked.length() == 0) {
-            throw new IOException("NewPipe: нет аудиопотоков");
-        }
-
-        JSONObject res = new JSONObject();
-        res.put("ok", true);
-        res.put("client", "NewPipe");
-        res.put("title", info.getName() != null ? info.getName() : "");
-        res.put("uploader", info.getUploaderName() != null ? info.getUploaderName() : "");
-        res.put("duration", (int) Math.max(0, info.getDuration()));
-        res.put("streams", picked);
-        return res;
+        return ordered;
     }
 
-    private String fetchVisitorDataSafe() {
-        if (cachedVisitorData != null && !cachedVisitorData.isEmpty()) {
-            return cachedVisitorData;
+    private int parseHeight(String res) {
+        if (res == null) return 9999;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < res.length(); i++) {
+            char c = res.charAt(i);
+            if (Character.isDigit(c)) sb.append(c);
+            else break;
         }
-        HttpURLConnection conn = null;
+        if (sb.length() == 0) return 9999;
         try {
-            URL url = new URL("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false");
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setConnectTimeout(4000);
-            conn.setReadTimeout(5000);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("User-Agent", NP_USER_AGENT);
-            conn.setRequestProperty("Origin", "https://www.youtube.com");
-            String payload = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\"2.20260708.00.00\",\"hl\":\"en\",\"gl\":\"US\"}}}";
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(payload.getBytes(StandardCharsets.UTF_8));
-            }
-            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
-                String raw = readAllUtf8(conn.getInputStream());
-                JSONObject obj = new JSONObject(raw);
-                JSONObject rc = obj.optJSONObject("responseContext");
-                if (rc != null) {
-                    String vd = rc.optString("visitorData", "");
-                    if (!vd.isEmpty()) {
-                        cachedVisitorData = vd;
-                        return vd;
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        } finally {
-            if (conn != null) {
-                try {
-                    conn.disconnect();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        return "";
-    }
-
-    private JSONObject extractViaAndroidVr(String videoId) throws Exception {
-        String visitorData = fetchVisitorDataSafe();
-        String ua = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-        JSONObject client = new JSONObject();
-        client.put("clientName", "ANDROID_VR");
-        client.put("clientVersion", "1.65.10");
-        client.put("hl", "en");
-        client.put("gl", "US");
-        client.put("deviceMake", "Oculus");
-        client.put("deviceModel", "Quest 3");
-        client.put("osName", "Android");
-        client.put("osVersion", "12L");
-        client.put("androidSdkVersion", 32);
-        client.put("userAgent", ua);
-        if (!visitorData.isEmpty()) client.put("visitorData", visitorData);
-
-        JSONObject body = new JSONObject();
-        body.put("videoId", videoId);
-        body.put("contentCheckOk", true);
-        body.put("racyCheckOk", true);
-        body.put("context", new JSONObject().put("client", client));
-
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false");
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("POST");
-            conn.setDoOutput(true);
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(10000);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", ua);
-            conn.setRequestProperty("X-YouTube-Client-Name", "28");
-            conn.setRequestProperty("X-YouTube-Client-Version", "1.65.10");
-            conn.setRequestProperty("Origin", "https://www.youtube.com");
-            if (!visitorData.isEmpty()) conn.setRequestProperty("X-Goog-Visitor-Id", visitorData);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            int code = conn.getResponseCode();
-            String raw = readAllUtf8(code >= 400 ? conn.getErrorStream() : conn.getInputStream());
-            if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
-
-            JSONObject json = new JSONObject(raw);
-            JSONObject playability = json.optJSONObject("playabilityStatus");
-            String status = playability != null ? playability.optString("status", "") : "";
-            if (!"OK".equalsIgnoreCase(status)) {
-                String reason = playability != null ? playability.optString("reason", "") : "";
-                throw new IOException(status + (reason.isEmpty() ? "" : ": " + reason));
-            }
-            JSONObject sd = json.optJSONObject("streamingData");
-            if (sd == null) throw new IOException("Нет streamingData");
-
-            JSONObject bestM4a = null;
-            int bestM4aBr = -1;
-            JSONObject bestOther = null;
-            int bestOtherBr = -1;
-            JSONArray adaptive = sd.optJSONArray("adaptiveFormats");
-            if (adaptive != null) {
-                for (int i = 0; i < adaptive.length(); i++) {
-                    JSONObject f = adaptive.optJSONObject(i);
-                    if (f == null) continue;
-                    String streamUrl = f.optString("url", "");
-                    String mime = f.optString("mimeType", "");
-                    if (streamUrl.isEmpty() || !mime.startsWith("audio/")) continue;
-                    int br = f.optInt("bitrate", 0);
-                    String cleanMime = mime.split(";")[0].trim();
-                    JSONObject entry = new JSONObject();
-                    entry.put("url", streamUrl);
-                    entry.put("mime", cleanMime);
-                    entry.put("ua", ua);
-                    entry.put("bitrate", br);
-                    if (cleanMime.contains("mp4")) {
-                        if (br > bestM4aBr) {
-                            bestM4aBr = br;
-                            bestM4a = entry;
-                        }
-                    } else if (br > bestOtherBr) {
-                        bestOtherBr = br;
-                        bestOther = entry;
-                    }
-                }
-            }
-            JSONArray picked = new JSONArray();
-            if (bestM4a != null) picked.put(bestM4a);
-            if (bestOther != null) picked.put(bestOther);
-            if (picked.length() == 0) throw new IOException("Потоки зашифрованы");
-
-            JSONObject vd = json.optJSONObject("videoDetails");
-            JSONObject res = new JSONObject();
-            res.put("ok", true);
-            res.put("client", "ANDROID_VR");
-            res.put("title", vd != null ? vd.optString("title", "") : "");
-            res.put("uploader", vd != null ? vd.optString("author", "") : "");
-            res.put("duration", vd != null ? vd.optInt("lengthSeconds", 0) : 0);
-            res.put("streams", picked);
-            return res;
-        } finally {
-            if (conn != null) {
-                try {
-                    conn.disconnect();
-                } catch (Exception ignored) {
-                }
-            }
+            return Integer.parseInt(sb.toString());
+        } catch (NumberFormatException e) {
+            return 9999;
         }
     }
 
-    private JSONObject extractAudioInfo(String videoId) throws Exception {
-        StringBuilder errs = new StringBuilder();
-        try {
-            return extractViaNewPipe(videoId);
-        } catch (Throwable e) {
-            errs.append("NewPipe: ").append(safeMsg(e));
-        }
-        try {
-            return extractViaAndroidVr(videoId);
-        } catch (Throwable e) {
-            errs.append("; VR: ").append(safeMsg(e));
-        }
-        throw new IOException(errs.toString());
-    }
-
-    // --- НАТИВНОЕ СКАЧИВАНИЕ ЧАНКАМИ НА ДИСК ---
-
-    private long downloadStreamChunked(String streamUrl, String userAgent, File targetPart, int myGen) throws IOException {
-        String ua = (userAgent != null && !userAgent.isEmpty()) ? userAgent : NP_USER_AGENT;
+    private long downloadStreamChunked(String streamUrl, File targetFile, int myGen) throws IOException {
         long offset = 0;
         long totalLen = -1;
 
-        try (FileOutputStream fos = new FileOutputStream(targetPart, false)) {
+        try (FileOutputStream fos = new FileOutputStream(targetFile, false)) {
             byte[] buf = new byte[16384];
             while (totalLen < 0 || offset < totalLen) {
                 if (downloadGen.get() != myGen) {
@@ -1261,56 +894,41 @@ public class MainActivity extends Activity {
                     rangeEnd = totalLen - 1;
                 }
 
-                IOException lastChunkErr = null;
+                IOException lastErr = null;
                 boolean chunkOk = false;
 
                 for (int attempt = 0; attempt < 2 && !chunkOk; attempt++) {
-                    HttpURLConnection conn = null;
-                    try {
-                        String currentUrl = streamUrl;
-                        int status = -1;
-                        for (int r = 0; r < 6; r++) {
-                            URL u = new URL(currentUrl);
-                            conn = (HttpURLConnection) u.openConnection();
-                            conn.setInstanceFollowRedirects(false);
-                            conn.setConnectTimeout(10000);
-                            conn.setReadTimeout(20000);
-                            conn.setRequestMethod("GET");
-                            conn.setRequestProperty("User-Agent", ua);
-                            conn.setRequestProperty("Accept", "*/*");
-                            conn.setRequestProperty("Accept-Encoding", "identity");
-                            conn.setRequestProperty("Origin", "https://www.youtube.com");
-                            conn.setRequestProperty("Referer", "https://www.youtube.com/");
-                            conn.setRequestProperty("Range", "bytes=" + offset + "-" + rangeEnd);
+                    if (downloadGen.get() != myGen) {
+                        throw new IOException("CANCELLED");
+                    }
+                    okhttp3.Request req = new okhttp3.Request.Builder()
+                            .url(streamUrl)
+                            .header("User-Agent", USER_AGENT)
+                            .header("Accept", "*/*")
+                            .header("Range", "bytes=" + offset + "-" + rangeEnd)
+                            .build();
 
-                            status = conn.getResponseCode();
-                            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-                                String loc = conn.getHeaderField("Location");
-                                conn.disconnect();
-                                conn = null;
-                                if (loc == null || loc.isEmpty()) throw new IOException("Пустой редирект");
-                                currentUrl = new URL(u, loc).toString();
-                                continue;
-                            }
-                            break;
-                        }
-                        if (conn == null) throw new IOException("Слишком много редиректов");
-
-                        if (status == 416 && offset > 0) {
+                    Call call = httpClient.newCall(req);
+                    activeDownloadCall.set(call);
+                    try (okhttp3.Response resp = call.execute()) {
+                        int code = resp.code();
+                        if (code == 416 && offset > 0) {
                             totalLen = offset;
                             chunkOk = true;
                             break;
                         }
-                        if (status != 200 && status != 206) {
-                            throw new IOException("HTTP " + status);
+                        if (code == 403 || code == 410 || code == 404) {
+                            throw new IOException("HTTP " + code);
                         }
-                        String ct = conn.getContentType();
+                        if (code != 200 && code != 206) {
+                            throw new IOException("HTTP " + code);
+                        }
+                        String ct = resp.header("Content-Type");
                         if (ct != null && (ct.toLowerCase().contains("text/html") || ct.toLowerCase().contains("application/json"))) {
                             throw new IOException("Сервер отдал не аудио");
                         }
-
-                        if (status == 206) {
-                            String cr = conn.getHeaderField("Content-Range");
+                        if (code == 206) {
+                            String cr = resp.header("Content-Range");
                             if (cr != null) {
                                 Matcher m = PAT_CONTENT_RANGE.matcher(cr);
                                 if (m.find()) {
@@ -1319,39 +937,42 @@ public class MainActivity extends Activity {
                             }
                         }
 
-                        long bytesThisChunk = 0;
-                        try (InputStream is = conn.getInputStream()) {
+                        if (resp.body() == null) {
+                            throw new IOException("Пустой ответ");
+                        }
+                        long readChunk = 0;
+                        try (InputStream is = resp.body().byteStream()) {
                             int n;
                             while ((n = is.read(buf)) != -1) {
                                 if (downloadGen.get() != myGen) {
+                                    call.cancel();
                                     throw new IOException("CANCELLED");
                                 }
                                 fos.write(buf, 0, n);
-                                bytesThisChunk += n;
+                                readChunk += n;
                             }
                         }
 
-                        offset += bytesThisChunk;
-                        if (status == 200) {
-                            totalLen = offset;
-                        } else if (bytesThisChunk == 0) {
+                        offset += readChunk;
+                        if (code == 200 || readChunk == 0) {
                             totalLen = offset;
                         }
                         chunkOk = true;
                     } catch (IOException e) {
-                        if ("CANCELLED".equals(e.getMessage())) throw e;
-                        lastChunkErr = e;
-                    } finally {
-                        if (conn != null) {
-                            try {
-                                conn.disconnect();
-                            } catch (Exception ignored) {
-                            }
+                        if ("CANCELLED".equals(e.getMessage()) || downloadGen.get() != myGen) {
+                            throw new IOException("CANCELLED");
                         }
+                        // При 403/410 не тратим время на повтор — сразу отдаём наверх для переключения потока
+                        if (e.getMessage() != null && (e.getMessage().contains("HTTP 403") || e.getMessage().contains("HTTP 410"))) {
+                            throw e;
+                        }
+                        lastErr = e;
+                    } finally {
+                        activeDownloadCall.compareAndSet(call, null);
                     }
                 }
                 if (!chunkOk) {
-                    throw lastChunkErr != null ? lastChunkErr : new IOException("Сбой загрузки фрагмента");
+                    throw lastErr != null ? lastErr : new IOException("Сбой загрузки фрагмента");
                 }
             }
             fos.flush();
@@ -1363,16 +984,150 @@ public class MainActivity extends Activity {
         return offset;
     }
 
+    private void remuxAudio(File source, File target, boolean isOpus) throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        MediaMuxer muxer = null;
+        try {
+            extractor.setDataSource(source.getAbsolutePath());
+            int audioTrack = -1;
+            android.media.MediaFormat trackFormat = null;
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                android.media.MediaFormat fmt = extractor.getTrackFormat(i);
+                String mime = fmt.getString(android.media.MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    audioTrack = i;
+                    trackFormat = fmt;
+                    break;
+                }
+            }
+            if (audioTrack < 0 || trackFormat == null) {
+                throw new IOException("Аудиодорожка не найдена");
+            }
+            extractor.selectTrack(audioTrack);
+            int outputFormat = (isOpus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    ? MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG
+                    : MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4;
+
+            muxer = new MediaMuxer(target.getAbsolutePath(), outputFormat);
+            int outTrack = muxer.addTrack(trackFormat);
+            muxer.start();
+
+            ByteBuffer buffer = ByteBuffer.allocate(MUXER_BUFFER_SIZE);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            long lastPts = 0;
+            while (true) {
+                int sampleSize = extractor.readSampleData(buffer, 0);
+                if (sampleSize < 0) break;
+                long pts = extractor.getSampleTime();
+                if (pts < 0) break;
+                if (pts < lastPts) pts = lastPts;
+                lastPts = pts;
+                int flags = (extractor.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                        ? MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        : 0;
+                info.set(0, sampleSize, pts, flags);
+                muxer.writeSampleData(outTrack, buffer, info);
+                extractor.advance();
+            }
+            muxer.stop();
+        } finally {
+            if (muxer != null) {
+                try {
+                    muxer.release();
+                } catch (Exception ignored) {
+                }
+            }
+            extractor.release();
+        }
+    }
+
+    private SavedAsset publishAudioFile(File readyFile, String artistDir, String albumDir, String fileName, String mime)
+            throws IOException {
+        long size = readyFile.length();
+        String folderPath = artistDir + "/" + albumDir;
+
+        // На Android 10+ сохраняем прямо в общую Music/Shard/Автор/Альбом через MediaStore
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                ContentResolver cr = getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Audio.Media.DISPLAY_NAME, fileName);
+                values.put(MediaStore.Audio.Media.MIME_TYPE, mime);
+                values.put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Shard/" + folderPath);
+                values.put(MediaStore.Audio.Media.IS_PENDING, 1);
+
+                Uri uri = cr.insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+                if (uri != null) {
+                    try (OutputStream os = cr.openOutputStream(uri);
+                         FileInputStream fis = new FileInputStream(readyFile)) {
+                        if (os == null) throw new IOException("Не удалось открыть поток записи");
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = fis.read(buf)) != -1) {
+                            os.write(buf, 0, n);
+                        }
+                        os.flush();
+                    } catch (Exception e) {
+                        try {
+                            cr.delete(uri, null, null);
+                        } catch (Exception ignored) {
+                        }
+                        throw e;
+                    }
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Audio.Media.IS_PENDING, 0);
+                    cr.update(uri, done, null, null);
+
+                    long mediaId = ContentUris.parseId(uri);
+                    String nativeUrl = "https://" + VIRTUAL_HOST + "/media/" + mediaId;
+                    return new SavedAsset(nativeUrl, "media:" + mediaId, folderPath, fileName, mime, size);
+                }
+            } catch (Exception ignored) {
+                // Фоллбэк в папку приложения ниже
+            }
+        }
+
+        File targetDir = new File(new File(getShardMusicRoot(), artistDir), albumDir);
+        if (!targetDir.exists()) targetDir.mkdirs();
+        File finalFile = new File(targetDir, fileName);
+        if (finalFile.exists()) finalFile.delete();
+        if (!readyFile.renameTo(finalFile)) {
+            try (FileInputStream fis = new FileInputStream(readyFile);
+                 FileOutputStream fos = new FileOutputStream(finalFile)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    fos.write(buf, 0, n);
+                }
+                fos.flush();
+            }
+        }
+        String relPath = folderPath + "/" + fileName;
+        String nativeUrl = "https://" + VIRTUAL_HOST + "/file?p=" + URLEncoder.encode(relPath, "UTF-8");
+        return new SavedAsset(nativeUrl, relPath, folderPath, fileName, mime, finalFile.length());
+    }
+
     private WebResourceResponse handleYtDownloadRequest(Uri uri) {
         String videoId = uri.getQueryParameter("id");
         if (videoId == null || !videoId.matches("[A-Za-z0-9_-]{11}")) {
             return errorJson(400, "Неверный videoId");
         }
         int myGen = downloadGen.get();
+        File workDir = new File(getCacheDir(), "shard-dl");
+        if (!workDir.exists()) workDir.mkdirs();
+        File srcFile = new File(workDir, videoId + ".src");
+        File muxFile = new File(workDir, videoId + ".mux");
+
         try {
-            JSONObject info = extractAudioInfo(videoId);
+            ensureNewPipeInit();
+            StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=" + videoId);
             if (downloadGen.get() != myGen) {
                 return errorJson(499, "Загрузка отменена");
+            }
+
+            List<StreamCandidate> candidates = extractStreamCandidates(info);
+            if (candidates.isEmpty()) {
+                return errorJson(502, "Нет доступных аудиопотоков");
             }
 
             String reqTitle = uri.getQueryParameter("title");
@@ -1382,68 +1137,35 @@ public class MainActivity extends Activity {
 
             String title = (reqTitle != null && !reqTitle.trim().isEmpty())
                     ? reqTitle.trim()
-                    : info.optString("title", "Без названия");
+                    : (info.getName() != null ? info.getName().trim() : "Без названия");
             String artist = cleanArtistName(
                     (reqArtist != null && !reqArtist.trim().isEmpty())
                             ? reqArtist
-                            : info.optString("uploader", "")
+                            : info.getUploaderName()
             );
             String album = (reqAlbum != null && !reqAlbum.trim().isEmpty())
                     ? reqAlbum.trim()
                     : "Синглы";
 
-            String artistDirName = sanitizePathPart(artist, "Unknown");
-            String albumDirName = sanitizePathPart(album, "Синглы");
+            String artistDir = sanitizePathPart(artist, "Unknown");
+            String albumDir = sanitizePathPart(album, "Синглы");
             String numPrefix = trackNum > 0 ? String.format("%02d - ", trackNum) : "";
             String baseName = numPrefix + sanitizePathPart(title, videoId);
 
-            JSONArray streams = info.optJSONArray("streams");
-            if (streams == null || streams.length() == 0) {
-                return errorJson(502, "Нет доступных аудиопотоков");
-            }
-
-            File root = getShardMusicRoot();
-            File targetDir = new File(new File(root, artistDirName), albumDirName);
-            if (!targetDir.exists()) targetDir.mkdirs();
-
+            StreamCandidate downloadedCandidate = null;
             StringBuilder dlErrs = new StringBuilder();
-            for (int i = 0; i < streams.length(); i++) {
-                JSONObject st = streams.optJSONObject(i);
-                if (st == null) continue;
-                String sUrl = st.optString("url", "");
-                String mime = st.optString("mime", "audio/mp4");
-                String ua = st.optString("ua", NP_USER_AGENT);
-                if (sUrl.isEmpty()) continue;
 
-                String ext = mime.contains("webm") ? "webm" : "m4a";
-                String fileName = baseName + "." + ext;
-                File finalFile = new File(targetDir, fileName);
-                File partFile = new File(targetDir, fileName + ".part");
-
+            // Перебираем ВСЕ потоки, как в Aurora: при 403/сбое сразу берём следующий
+            for (StreamCandidate cand : candidates) {
+                if (downloadGen.get() != myGen) {
+                    return errorJson(499, "Загрузка отменена");
+                }
+                if (srcFile.exists()) srcFile.delete();
                 try {
-                    long size = downloadStreamChunked(sUrl, ua, partFile, myGen);
-                    if (finalFile.exists()) finalFile.delete();
-                    if (!partFile.renameTo(finalFile)) {
-                        throw new IOException("Не удалось сохранить файл");
-                    }
-                    String relPath = artistDirName + "/" + albumDirName + "/" + fileName;
-                    String nativeUrl = "https://" + VIRTUAL_HOST + "/file?p=" + URLEncoder.encode(relPath, "UTF-8");
-
-                    JSONObject res = new JSONObject();
-                    res.put("ok", true);
-                    res.put("nativePath", nativeUrl);
-                    res.put("relPath", relPath);
-                    res.put("folderPath", artistDirName + "/" + albumDirName);
-                    res.put("fileName", fileName);
-                    res.put("mime", mime);
-                    res.put("size", size);
-                    res.put("title", title);
-                    res.put("artist", artist);
-                    res.put("album", album);
-                    res.put("duration", info.optInt("duration", 0));
-                    return jsonResponse(200, res.toString());
+                    downloadStreamChunked(cand.url, srcFile, myGen);
+                    downloadedCandidate = cand;
+                    break;
                 } catch (IOException e) {
-                    if (partFile.exists()) partFile.delete();
                     if ("CANCELLED".equals(e.getMessage())) {
                         return errorJson(499, "Загрузка отменена");
                     }
@@ -1451,26 +1173,62 @@ public class MainActivity extends Activity {
                     dlErrs.append(safeMsg(e));
                 }
             }
-            return errorJson(502, dlErrs.length() > 0 ? dlErrs.toString() : "Не удалось скачать поток");
+
+            if (downloadedCandidate == null) {
+                return errorJson(502, dlErrs.length() > 0 ? dlErrs.toString() : "Не удалось скачать поток");
+            }
+
+            // Ремуксим в чистый контейнер (M4A или OGG) для мгновенной перемотки
+            File readyFile = srcFile;
+            String ext = downloadedCandidate.isOpus ? "webm" : "m4a";
+            String mime = downloadedCandidate.isOpus ? "audio/webm" : "audio/mp4";
+
+            boolean canRemux = !downloadedCandidate.isOpus || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+            if (canRemux) {
+                if (muxFile.exists()) muxFile.delete();
+                try {
+                    remuxAudio(srcFile, muxFile, downloadedCandidate.isOpus);
+                    if (muxFile.exists() && muxFile.length() > 1024) {
+                        readyFile = muxFile;
+                        if (downloadedCandidate.isOpus) {
+                            ext = "ogg";
+                            mime = "audio/ogg";
+                        } else {
+                            ext = "m4a";
+                            mime = "audio/mp4";
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // Если контейнер нестандартный — отдаём исходный скачанный файл
+                    readyFile = srcFile;
+                }
+            }
+
+            String fileName = baseName + "." + ext;
+            SavedAsset saved = publishAudioFile(readyFile, artistDir, albumDir, fileName, mime);
+
+            JSONObject res = new JSONObject();
+            res.put("ok", true);
+            res.put("nativePath", saved.nativePath);
+            res.put("relPath", saved.relPath);
+            res.put("folderPath", saved.folderPath);
+            res.put("fileName", saved.fileName);
+            res.put("mime", saved.mime);
+            res.put("size", saved.size);
+            res.put("title", title);
+            res.put("artist", artist);
+            res.put("album", album);
+            res.put("duration", (int) Math.max(0, info.getDuration()));
+            return jsonResponse(200, res.toString());
         } catch (Throwable t) {
             return errorJson(502, safeMsg(t));
+        } finally {
+            if (srcFile.exists()) srcFile.delete();
+            if (muxFile.exists()) muxFile.delete();
         }
     }
 
-    private WebResourceResponse handleYtInfoRequest(Uri uri) {
-        String videoId = uri.getQueryParameter("id");
-        if (videoId == null || !videoId.matches("[A-Za-z0-9_-]{11}")) {
-            return errorJson(400, "Bad videoId");
-        }
-        try {
-            JSONObject info = extractAudioInfo(videoId);
-            return jsonResponse(200, info.toString());
-        } catch (Throwable t) {
-            return errorJson(502, safeMsg(t));
-        }
-    }
-
-    // --- РАЗДАЧА ЛОКАЛЬНЫХ ФАЙЛОВ И MEDIASTORE С ПОДДЕРЖКОЙ RANGE ---
+    // --- РАЗДАЧА ФАЙЛОВ И MEDIASTORE С ПОДДЕРЖКОЙ RANGE ---
 
     private String getRangeHeader(WebResourceRequest request) {
         Map<String, String> headers = request.getRequestHeaders();
@@ -1580,14 +1338,12 @@ public class MainActivity extends Activity {
     }
 
     private WebResourceResponse handleMediaStoreRequest(WebResourceRequest request, long mediaId) {
-        if (!hasAudioPermission() || mediaId <= 0) {
-            return notFoundResponse();
-        }
+        if (mediaId <= 0) return notFoundResponse();
         Uri audioUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId);
         try {
             ContentResolver cr = getContentResolver();
             String mime = cr.getType(audioUri);
-            if (mime == null || mime.isEmpty()) mime = "audio/mpeg";
+            if (mime == null || mime.isEmpty()) mime = "audio/mp4";
             AssetFileDescriptor afd = cr.openAssetFileDescriptor(audioUri, "r");
             if (afd == null) return notFoundResponse();
             long len = afd.getLength();
@@ -1601,6 +1357,11 @@ public class MainActivity extends Activity {
     private boolean deleteLocalFileInternal(String relPath) {
         if (relPath == null || relPath.isEmpty() || relPath.contains("..")) return false;
         try {
+            if (relPath.startsWith("media:")) {
+                long id = Long.parseLong(relPath.substring(6));
+                Uri uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
+                return getContentResolver().delete(uri, null, null) > 0;
+            }
             File root = getShardMusicRoot().getCanonicalFile();
             File target = new File(root, relPath).getCanonicalFile();
             if (!target.getPath().startsWith(root.getPath()) || !target.isFile()) return false;
@@ -1717,54 +1478,29 @@ public class MainActivity extends Activity {
         });
     }
 
-    // --- ПРОКСИ (НА СЛУЧАЙ КАСТОМНОГО ЗЕРКАЛА) ---
+    // --- ПРОКСИ НА OKHTTP (НА СЛУЧАЙ КАСТОМНОГО ЗЕРКАЛА) ---
 
     private WebResourceResponse handleProxyRequest(Uri uri) {
         String targetUrl = uri.getQueryParameter("url");
         if (targetUrl == null || (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://"))) {
             return proxyErrorResponse(400, "Bad proxy URL");
         }
-        int connectTimeout = parseClampedInt(uri.getQueryParameter("ct"), 6000, 1500, 20000);
-        int readTimeout = parseClampedInt(uri.getQueryParameter("rt"), 25000, 3000, 120000);
         String customUa = uri.getQueryParameter("ua");
-        String userAgent = (customUa != null && !customUa.trim().isEmpty())
-                ? customUa.trim()
-                : NP_USER_AGENT;
+        String ua = (customUa != null && !customUa.trim().isEmpty()) ? customUa.trim() : USER_AGENT;
 
-        HttpURLConnection conn = null;
         try {
-            String currentUrl = targetUrl;
-            int status = -1;
-            for (int i = 0; i < 6; i++) {
-                URL url = new URL(currentUrl);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(connectTimeout);
-                conn.setReadTimeout(readTimeout);
-                conn.setRequestMethod("GET");
-                conn.setRequestProperty("User-Agent", userAgent);
-                conn.setRequestProperty("Accept", "*/*");
-                status = conn.getResponseCode();
-                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
-                    String location = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    conn = null;
-                    if (location == null || location.isEmpty()) return proxyErrorResponse(502, "Empty redirect");
-                    currentUrl = new URL(url, location).toString();
-                    if (!currentUrl.startsWith("https://") && !currentUrl.startsWith("http://")) {
-                        return proxyErrorResponse(400, "Bad redirect URL");
-                    }
-                    continue;
-                }
-                break;
-            }
-            if (conn == null) return proxyErrorResponse(502, "Too many redirects");
-
-            String reason = conn.getResponseMessage();
+            okhttp3.Request req = new okhttp3.Request.Builder()
+                    .url(targetUrl)
+                    .header("User-Agent", ua)
+                    .header("Accept", "*/*")
+                    .build();
+            final okhttp3.Response resp = httpClient.newCall(req).execute();
+            int status = resp.code();
+            String reason = resp.message();
             if (reason == null || reason.trim().isEmpty()) {
                 reason = (status >= 200 && status < 300) ? "OK" : "Error";
             }
-            String ct = conn.getContentType();
+            String ct = resp.header("Content-Type");
             String mime = "application/octet-stream";
             String encoding = null;
             if (ct != null && !ct.isEmpty()) {
@@ -1775,46 +1511,25 @@ public class MainActivity extends Activity {
                     if (part.toLowerCase().startsWith("charset=")) encoding = part.substring(8).trim();
                 }
             }
-
-            final HttpURLConnection activeConn = conn;
-            InputStream rawStream = status >= 400 ? activeConn.getErrorStream() : activeConn.getInputStream();
-            if (rawStream == null) {
-                activeConn.disconnect();
-                rawStream = new ByteArrayInputStream(new byte[0]);
-            } else {
-                rawStream = new FilterInputStream(rawStream) {
-                    @Override
-                    public void close() throws IOException {
-                        try {
-                            super.close();
-                        } finally {
+            InputStream stream = resp.body() != null
+                    ? new FilterInputStream(resp.body().byteStream()) {
+                        @Override
+                        public void close() throws IOException {
                             try {
-                                activeConn.disconnect();
-                            } catch (Exception ignored) {
+                                super.close();
+                            } finally {
+                                resp.close();
                             }
                         }
                     }
-                };
-            }
+                    : new ByteArrayInputStream(new byte[0]);
+            if (resp.body() == null) resp.close();
+
             Map<String, String> headers = new HashMap<>();
             headers.put("Access-Control-Allow-Origin", "*");
             headers.put("Cache-Control", "no-store");
-            return new WebResourceResponse(mime, encoding, status, reason, headers, rawStream);
-        } catch (SocketTimeoutException e) {
-            if (conn != null) {
-                try {
-                    conn.disconnect();
-                } catch (Exception ignored) {
-                }
-            }
-            return proxyErrorResponse(504, "Proxy timeout");
+            return new WebResourceResponse(mime, encoding, status, reason, headers, stream);
         } catch (Exception e) {
-            if (conn != null) {
-                try {
-                    conn.disconnect();
-                } catch (Exception ignored) {
-                }
-            }
             return proxyErrorResponse(502, safeMsg(e));
         }
     }
@@ -1829,17 +1544,6 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return fallback;
         }
-    }
-
-    private String readAllUtf8(InputStream is) throws IOException {
-        if (is == null) return "";
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = is.read(buf)) != -1) {
-            bos.write(buf, 0, n);
-        }
-        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
     }
 
     private String safeMsg(Throwable t) {
@@ -1888,10 +1592,6 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (loginDialog != null && loginDialog.isShowing()) {
-            loginDialog.dismiss();
-            return;
-        }
         if (webView == null) {
             moveTaskToBack(true);
             return;
@@ -1906,9 +1606,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         downloadGen.incrementAndGet();
-        if (loginDialog != null && loginDialog.isShowing()) {
+        Call active = activeDownloadCall.getAndSet(null);
+        if (active != null) {
             try {
-                loginDialog.dismiss();
+                active.cancel();
             } catch (Exception ignored) {
             }
         }
@@ -1944,7 +1645,6 @@ public class MainActivity extends Activity {
             if (path.equals("/ytalbum")) return handleYtAlbumRequest(uri);
             if (path.equals("/ytartist")) return handleYtArtistRequest(uri);
             if (path.equals("/ytdownload")) return handleYtDownloadRequest(uri);
-            if (path.equals("/ytinfo")) return handleYtInfoRequest(uri);
             if (path.equals("/proxy")) return handleProxyRequest(uri);
             if (path.equals("/file")) return handleLocalFileRequest(request, uri);
             if (path.startsWith("/media/")) {
@@ -1980,17 +1680,7 @@ public class MainActivity extends Activity {
     private class ShardBridge {
         @JavascriptInterface
         public boolean isYtLoggedIn() {
-            return isYtLoggedInInternal();
-        }
-
-        @JavascriptInterface
-        public void openYtLogin() {
-            mainHandler.post(MainActivity.this::openYtLoginDialog);
-        }
-
-        @JavascriptInterface
-        public void logoutYt() {
-            mainHandler.post(MainActivity.this::logoutYtInternal);
+            return false;
         }
 
         @JavascriptInterface
@@ -2027,6 +1717,13 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void cancelDownload() {
             downloadGen.incrementAndGet();
+            Call active = activeDownloadCall.getAndSet(null);
+            if (active != null) {
+                try {
+                    active.cancel();
+                } catch (Exception ignored) {
+                }
+            }
         }
 
         @JavascriptInterface
