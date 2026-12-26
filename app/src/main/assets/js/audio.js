@@ -1,247 +1,121 @@
 (function (global) {
   'use strict';
   const Shard = (global.Shard = global.Shard || {});
-  const el = new Audio();
-  el.preload = 'metadata';
-  let currentBlobUrl = null;
-  let loadToken = 0;
-  let lastSavedPosAt = 0;
-  let loadedTrackId = null;
   const listeners = new Set();
+
+  const snap = {
+    isPlaying: false,
+    currentTime: 0,
+    duration: 0,
+    trackId: null
+  };
 
   function emit(type, payload) {
     listeners.forEach((fn) => {
-      try {
-        fn(type, payload);
-      } catch (err) {
-        console.error('[Shard.Audio] listener error:', err);
-      }
-    });
-  }
-
-  function revokeBlobUrl() {
-    if (currentBlobUrl) {
-      URL.revokeObjectURL(currentBlobUrl);
-      currentBlobUrl = null;
-    }
-  }
-
-  function updateMediaSessionMeta(track) {
-    if (!('mediaSession' in navigator)) return;
-    if (!track) {
-      navigator.mediaSession.metadata = null;
-      return;
-    }
-    try {
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: track.title || 'Без названия',
-        artist: track.artist || 'Неизвестен',
-        album: track.album || 'shard'
-      });
-    } catch (_) {}
-  }
-
-  function updateMediaSessionPosition() {
-    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') {
-      return;
-    }
-    if (!Number.isFinite(el.duration) || el.duration <= 0) return;
-    try {
-      navigator.mediaSession.setPositionState({
-        duration: el.duration,
-        playbackRate: el.playbackRate || 1,
-        position: Math.min(el.currentTime || 0, el.duration)
-      });
-    } catch (_) {}
-  }
-
-  function bindMediaSessionHandlers() {
-    if (!('mediaSession' in navigator)) return;
-    const ms = navigator.mediaSession;
-    const safeBind = (action, handler) => {
-      try { ms.setActionHandler(action, handler); } catch (_) {}
-    };
-    safeBind('play', () => AudioEngine.play());
-    safeBind('pause', () => AudioEngine.pause());
-    safeBind('previoustrack', () => AudioEngine.prev());
-    safeBind('nexttrack', () => AudioEngine.next(true));
-    safeBind('seekto', (details) => {
-      if (details && Number.isFinite(details.seekTime)) {
-        AudioEngine.seek(details.seekTime);
-      }
+      try { fn(type, payload); } catch (err) { console.error('[Shard.Audio]', err); }
     });
   }
 
   const AudioEngine = {
     init() {
-      bindMediaSessionHandlers();
-      global.onShardPauseRequest = () => {
-        if (!el.paused) this.pause();
+      global.onShardNativeState = (playing, posSec, durSec) => {
+        snap.isPlaying = Boolean(playing);
+        snap.currentTime = Number.isFinite(posSec) ? posSec : 0;
+        if (Number.isFinite(durSec) && durSec > 0) snap.duration = durSec;
+        Shard.Store.setPosition(snap.currentTime);
+        emit('state', { ...snap });
       };
-
-      el.addEventListener('loadedmetadata', () => {
-        const track = Shard.Store.getCurrentTrack();
-        if (track && Number.isFinite(el.duration) && el.duration > 0) {
-          Shard.Store.updateTrackDuration(track.id, el.duration);
-        }
-        updateMediaSessionPosition();
-        emit('time', this.getSnapshot());
-      });
-      el.addEventListener('timeupdate', () => {
-        const now = Date.now();
-        if (now - lastSavedPosAt > 3000 && !el.paused) {
-          lastSavedPosAt = now;
-          Shard.Store.setPosition(el.currentTime);
-        }
-        emit('time', this.getSnapshot());
-      });
-      el.addEventListener('play', () => {
-        if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
-        updateMediaSessionPosition();
-        emit('state', this.getSnapshot());
-      });
-      el.addEventListener('pause', () => {
-        if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
-        Shard.Store.setPosition(el.currentTime);
-        emit('state', this.getSnapshot());
-      });
-      el.addEventListener('ended', () => {
-        this.next(false);
-      });
-      el.addEventListener('error', () => {
-        emit('error', { message: 'Не удалось воспроизвести аудиофайл' });
-      });
-
-      Shard.Store.subscribe((_, reason) => {
-        if (reason === 'playback:stopped' || reason === 'reset') {
-          this.stop();
-        }
-      });
+      global.onShardNativeEnded = () => {
+        this.next();
+      };
+      global.onShardNativeNext = () => {
+        this.next();
+      };
+      global.onShardNativePrev = () => {
+        this.prev();
+      };
+      global.onShardNativeShuffle = (enabled) => {
+        Shard.Store.setShuffle(Boolean(enabled), true);
+      };
+      global.onShardNativeError = (msg) => {
+        snap.isPlaying = false;
+        emit('error', { message: msg || 'Ошибка воспроизведения' });
+      };
     },
+
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
+
     getSnapshot() {
-      return {
-        isPlaying: !el.paused && !el.ended,
-        currentTime: Number.isFinite(el.currentTime) ? el.currentTime : 0,
-        duration: Number.isFinite(el.duration) ? el.duration : 0,
-        trackId: loadedTrackId
-      };
+      return { ...snap };
     },
-    async loadTrack(trackId, opts = {}) {
+
+    loadTrack(trackId, opts = {}) {
       const { autoplay = true, startTime = 0 } = opts;
-      const track = Shard.Store.getState().tracks[trackId];
-      if (!track) {
-        this.stop();
-        return;
-      }
-      const myToken = ++loadToken;
-      el.pause();
-      revokeBlobUrl();
+      const st = Shard.Store.getState();
+      const track = st.tracks[trackId];
+      if (!track) return;
 
-      const source = await Shard.Bridge.resolveTrackSource(track);
-      if (myToken !== loadToken) {
-        if (source && source.isBlob) URL.revokeObjectURL(source.url);
-        return;
-      }
-      if (!source || !source.url) {
-        loadedTrackId = null;
-        emit('error', { message: 'Файл трека не найден в хранилище' });
-        return;
-      }
-      if (source.isBlob) currentBlobUrl = source.url;
-      loadedTrackId = track.id;
-      el.src = source.url;
-      updateMediaSessionMeta(track);
+      snap.trackId = track.id;
+      snap.currentTime = startTime || 0;
+      snap.duration = track.duration || 0;
+      snap.isPlaying = Boolean(autoplay);
 
-      if (startTime > 0) {
-        const applyStart = () => {
-          el.removeEventListener('loadedmetadata', applyStart);
-          if (myToken === loadToken && Number.isFinite(el.duration)) {
-            el.currentTime = Math.min(startTime, Math.max(0, el.duration - 1));
-          }
-        };
-        el.addEventListener('loadedmetadata', applyStart);
-      }
-      el.load();
-      emit('state', this.getSnapshot());
-      if (autoplay) {
-        await this.play();
-      }
+      Shard.Bridge.playNativeTrack(track, (startTime || 0) * 1000, autoplay, st.playback.shuffle);
+      emit('state', { ...snap });
     },
-    async play() {
+
+    play() {
       const pb = Shard.Store.getState().playback;
       if (!pb.currentTrackId) return;
-      if (loadedTrackId !== pb.currentTrackId || !el.src) {
-        await this.loadTrack(pb.currentTrackId, { autoplay: true, startTime: pb.position || 0 });
+      if (snap.trackId !== pb.currentTrackId) {
+        this.loadTrack(pb.currentTrackId, { autoplay: true, startTime: pb.position || 0 });
         return;
       }
-      try {
-        await el.play();
-      } catch (err) {
-        console.warn('[Shard.Audio] play blocked:', err);
-      }
+      Shard.Bridge.setNativePlaying(true);
     },
+
     pause() {
-      el.pause();
+      Shard.Bridge.setNativePlaying(false);
     },
-    async togglePlay() {
-      if (!el.paused) this.pause();
-      else await this.play();
+
+    togglePlay() {
+      if (snap.isPlaying) this.pause();
+      else this.play();
     },
-    stop() {
-      loadToken++;
-      el.pause();
-      el.removeAttribute('src');
-      el.load();
-      revokeBlobUrl();
-      loadedTrackId = null;
-      updateMediaSessionMeta(null);
-      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
-      emit('state', this.getSnapshot());
-    },
+
     seek(seconds) {
-      if (!Number.isFinite(el.duration) || el.duration <= 0) return;
-      const target = Math.max(0, Math.min(seconds, el.duration));
-      el.currentTime = target;
+      if (!Number.isFinite(snap.duration) || snap.duration <= 0) return;
+      const target = Math.max(0, Math.min(seconds, snap.duration));
+      snap.currentTime = target;
       Shard.Store.setPosition(target);
-      updateMediaSessionPosition();
-      emit('time', this.getSnapshot());
+      Shard.Bridge.seekNative(target * 1000);
+      emit('time', { ...snap });
     },
+
     seekRatio(ratio) {
-      if (!Number.isFinite(el.duration) || el.duration <= 0) return;
-      this.seek(ratio * el.duration);
+      if (!Number.isFinite(snap.duration) || snap.duration <= 0) return;
+      this.seek(ratio * snap.duration);
     },
-    async next(isManual = true) {
-      const nextIdx = Shard.Store.getNextIndex(isManual);
-      if (nextIdx === -1) {
-        this.pause();
-        return;
-      }
-      const pb = Shard.Store.getState().playback;
-      if (!isManual && pb.repeat === 'one' && nextIdx === pb.currentIndex) {
-        this.seek(0);
-        await this.play();
-        return;
-      }
+
+    next() {
+      const nextIdx = Shard.Store.getNextIndex();
+      if (nextIdx === -1) return;
       const nextId = Shard.Store.setCurrentIndex(nextIdx);
-      if (nextId) {
-        await this.loadTrack(nextId, { autoplay: true, startTime: 0 });
-      }
+      if (nextId) this.loadTrack(nextId, { autoplay: true, startTime: 0 });
     },
-    async prev() {
-      if (el.currentTime > 3) {
+
+    prev() {
+      if (snap.currentTime > 3) {
         this.seek(0);
         return;
       }
       const prevIdx = Shard.Store.getPrevIndex();
       if (prevIdx === -1) return;
       const prevId = Shard.Store.setCurrentIndex(prevIdx);
-      if (prevId) {
-        await this.loadTrack(prevId, { autoplay: true, startTime: 0 });
-      }
+      if (prevId) this.loadTrack(prevId, { autoplay: true, startTime: 0 });
     }
   };
 
