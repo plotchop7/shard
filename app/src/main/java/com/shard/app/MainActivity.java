@@ -3,24 +3,17 @@ package com.shard.app;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
-import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.content.pm.PackageManager;
-import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.graphics.Color;
-import android.media.AudioManager;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaMuxer;
-import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -74,17 +67,14 @@ import org.schabi.newpipe.extractor.stream.StreamType;
 import org.schabi.newpipe.extractor.stream.VideoStream;
 
 import java.io.ByteArrayInputStream;
-import java.io.Closeable;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -94,6 +84,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -107,8 +98,8 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
     private static final String VIRTUAL_HOST = "shard.local";
-    private static final int REQ_AUDIO_PERM = 1001;
-    private static final int CHUNK_SIZE = 1024 * 1024; // 1 МБ на чанк
+    private static final int REQ_PERMS = 1001;
+    private static final int CHUNK_SIZE = 1024 * 1024;
     private static final int MUXER_BUFFER_SIZE = 1024 * 1024;
     private static final String USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -116,7 +107,6 @@ public class MainActivity extends Activity {
     private static final Pattern PAT_VIDEO_ID = Pattern.compile("(?:[?&]v=|youtu\\.be/|/shorts/)([A-Za-z0-9_-]{11})");
     private static final Pattern PAT_PLAYLIST_ID = Pattern.compile("[?&]list=([A-Za-z0-9_-]+)");
     private static final Pattern PAT_CHANNEL_ID = Pattern.compile("/channel/([A-Za-z0-9_-]+)");
-    private static final Pattern PAT_RANGE = Pattern.compile("bytes=(\\d*)-(\\d*)");
     private static final Pattern PAT_CONTENT_RANGE = Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+)");
 
     private static volatile boolean newPipeInitialized = false;
@@ -134,7 +124,6 @@ public class MainActivity extends Activity {
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private final AtomicInteger downloadGen = new AtomicInteger(0);
     private final AtomicReference<Call> activeDownloadCall = new AtomicReference<>(null);
-    private boolean noisyRegistered = false;
 
     private static final class SearchPageState {
         final SearchQueryHandler handler;
@@ -160,18 +149,16 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static final class SavedAsset {
-        final String nativePath;
-        final String relPath;
-        final String folderPath;
+    private static final class PublishedTrack {
+        final long mediaId;
+        final String filePath;
         final String fileName;
         final String mime;
         final long size;
 
-        SavedAsset(String nativePath, String relPath, String folderPath, String fileName, String mime, long size) {
-            this.nativePath = nativePath;
-            this.relPath = relPath;
-            this.folderPath = folderPath;
+        PublishedTrack(long mediaId, String filePath, String fileName, String mime, long size) {
+            this.mediaId = mediaId;
+            this.filePath = filePath;
             this.fileName = fileName;
             this.mime = mime;
             this.size = size;
@@ -187,57 +174,38 @@ public class MainActivity extends Activity {
             }
     );
 
-    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+    private final ShardPlaybackService.Callback playbackCallback = new ShardPlaybackService.Callback() {
         @Override
-        public void onReceive(Context context, Intent intent) {
-            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                evalJs("window.onShardPauseRequest && window.onShardPauseRequest()");
-            }
+        public void onStateChanged(boolean playing, double posSec, double durSec) {
+            evalJs("window.onShardNativeState && window.onShardNativeState(" + playing + "," + posSec + "," + durSec + ")");
+        }
+
+        @Override
+        public void onTrackEnded() {
+            evalJs("window.onShardNativeEnded && window.onShardNativeEnded()");
+        }
+
+        @Override
+        public void onNextRequested() {
+            evalJs("window.onShardNativeNext && window.onShardNativeNext()");
+        }
+
+        @Override
+        public void onPrevRequested() {
+            evalJs("window.onShardNativePrev && window.onShardNativePrev()");
+        }
+
+        @Override
+        public void onShuffleToggled(boolean shuffle) {
+            evalJs("window.onShardNativeShuffle && window.onShardNativeShuffle(" + shuffle + ")");
+        }
+
+        @Override
+        public void onError(String message) {
+            String safe = message != null ? message.replace("'", "") : "Ошибка воспроизведения";
+            evalJs("window.onShardNativeError && window.onShardNativeError('" + safe + "')");
         }
     };
-
-    private static final class BoundedInputStream extends InputStream {
-        private final InputStream delegate;
-        private final Closeable extraCloseable;
-        private long remaining;
-
-        BoundedInputStream(InputStream delegate, long limit, Closeable extraCloseable) {
-            this.delegate = delegate;
-            this.remaining = Math.max(0L, limit);
-            this.extraCloseable = extraCloseable;
-        }
-
-        @Override
-        public int read() throws IOException {
-            if (remaining <= 0) return -1;
-            int b = delegate.read();
-            if (b != -1) remaining--;
-            return b;
-        }
-
-        @Override
-        public int read(byte[] b, int off, int len) throws IOException {
-            if (remaining <= 0) return -1;
-            int toRead = (int) Math.min(len, remaining);
-            int n = delegate.read(b, off, toRead);
-            if (n > 0) remaining -= n;
-            return n;
-        }
-
-        @Override
-        public void close() throws IOException {
-            try {
-                delegate.close();
-            } finally {
-                if (extraCloseable != null) {
-                    try {
-                        extraCloseable.close();
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        }
-    }
 
     private void showCrashScreen(Throwable t) {
         StringWriter sw = new StringWriter();
@@ -265,16 +233,8 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         try {
-            try {
-                IntentFilter noisyFilter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    registerReceiver(noisyReceiver, noisyFilter, Context.RECEIVER_NOT_EXPORTED);
-                } else {
-                    registerReceiver(noisyReceiver, noisyFilter);
-                }
-                noisyRegistered = true;
-            } catch (Throwable ignored) {
-            }
+            ShardPlaybackService.setCallback(playbackCallback);
+            ensureShardFolder();
 
             webView = new WebView(this);
             webView.setBackgroundColor(Color.BLACK);
@@ -341,52 +301,32 @@ public class MainActivity extends Activity {
         });
     }
 
-    // --- СЕТЬ И ХРАНИЛИЩЕ ---
+    // --- ПАПКА music/shard ---
 
-    private boolean isOnlineInternal() {
+    private File getRootMusicShardDir() {
+        File ext = Environment.getExternalStorageDirectory();
+        File musicLower = new File(ext, "music");
+        File musicCap = new File(ext, "Music");
+        File musicBase = musicLower.exists() ? musicLower : (musicCap.exists() ? musicCap : musicLower);
+        return new File(musicBase, "shard");
+    }
+
+    private void ensureShardFolder() {
         try {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) return true;
-            Network net = cm.getActiveNetwork();
-            if (net == null) return false;
-            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            File dir = getRootMusicShardDir();
+            if (!dir.exists()) dir.mkdirs();
         } catch (Throwable ignored) {
-            return true;
         }
     }
 
-    private boolean isWifiConnectedInternal() {
-        try {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) return true;
-            Network net = cm.getActiveNetwork();
-            if (net == null) return false;
-            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-            if (caps == null) return false;
-            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
-        } catch (Throwable ignored) {
-            return true;
-        }
-    }
-
-    private File getShardMusicRoot() {
-        File base = getExternalFilesDir(Environment.DIRECTORY_MUSIC);
-        if (base == null) base = getFilesDir();
-        File root = new File(base, "Shard");
-        if (!root.exists()) root.mkdirs();
-        return root;
-    }
-
-    private String sanitizePathPart(String raw, String fallback) {
+    private String sanitizeFileName(String raw, String fallback) {
         if (raw == null) return fallback;
         String clean = raw
                 .replaceAll("[\\\\/:*?\"<>|]", "_")
                 .replaceAll("\\.\\.+", "_")
                 .replaceAll("\\s+", " ")
                 .trim();
-        if (clean.length() > 80) clean = clean.substring(0, 80).trim();
+        if (clean.length() > 90) clean = clean.substring(0, 90).trim();
         return clean.isEmpty() ? fallback : clean;
     }
 
@@ -420,7 +360,7 @@ public class MainActivity extends Activity {
         return m.find() ? m.group(1) : null;
     }
 
-    // --- NEWPIPE EXTRACTOR НА OKHTTP (СТРОГО АНОНИМНО) ---
+    // --- NEWPIPE EXTRACTOR НА OKHTTP (АНОНИМНО) ---
 
     private synchronized void ensureNewPipeInit() {
         if (newPipeInitialized) return;
@@ -453,9 +393,7 @@ public class MainActivity extends Activity {
                     }
                 }
             }
-            if (!hasUa) {
-                builder.header("User-Agent", USER_AGENT);
-            }
+            if (!hasUa) builder.header("User-Agent", USER_AGENT);
 
             String method = request.httpMethod();
             byte[] data = request.dataToSend();
@@ -484,7 +422,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // --- ПОИСК, АЛЬБОМЫ, АВТОРЫ ---
+    // --- ПОИСК (С ПЕРЕКЛЮЧАТЕЛЕМ YTM / YT) ---
 
     private JSONArray mapSearchInfoItems(List<InfoItem> rawItems, String kind) throws Exception {
         JSONArray out = new JSONArray();
@@ -507,7 +445,6 @@ public class MainActivity extends Activity {
                 o.put("remoteId", vid);
                 o.put("title", s.getName() != null ? s.getName().trim() : "Без названия");
                 o.put("artist", cleanArtistName(s.getUploaderName()));
-                o.put("album", "Синглы");
                 o.put("duration", s.getDuration());
                 out.put(o);
             } else if ("albums".equals(kind) && item instanceof PlaylistInfoItem) {
@@ -541,19 +478,23 @@ public class MainActivity extends Activity {
     private WebResourceResponse handleYtSearchRequest(Uri uri) {
         String q = uri.getQueryParameter("q");
         String kind = uri.getQueryParameter("kind");
+        String source = uri.getQueryParameter("source");
         if (kind == null || kind.isEmpty()) kind = "tracks";
+        boolean isYtm = !"yt".equalsIgnoreCase(source);
         if (q == null || q.trim().isEmpty()) {
             return jsonResponse(200, "{\"ok\":true,\"items\":[],\"nextToken\":null}");
         }
         try {
             ensureNewPipeInit();
             String[] filters;
-            if ("albums".equals(kind)) {
-                filters = new String[]{"music_albums", "music_playlists", "playlists"};
-            } else if ("artists".equals(kind)) {
-                filters = new String[]{"music_artists", "channels"};
+            if (isYtm) {
+                if ("albums".equals(kind)) filters = new String[]{"music_albums", "music_playlists"};
+                else if ("artists".equals(kind)) filters = new String[]{"music_artists", "channels"};
+                else filters = new String[]{"music_songs", "music_videos"};
             } else {
-                filters = new String[]{"music_songs", "videos"};
+                if ("albums".equals(kind)) filters = new String[]{"playlists"};
+                else if ("artists".equals(kind)) filters = new String[]{"channels"};
+                else filters = new String[]{"videos"};
             }
 
             JSONArray mapped = new JSONArray();
@@ -580,7 +521,7 @@ public class MainActivity extends Activity {
             }
 
             if (mapped.length() == 0 && lastErr != null) {
-                return errorJson(502, "Поиск YouTube: " + lastErr);
+                return errorJson(502, "Поиск: " + lastErr);
             }
 
             String token = null;
@@ -648,9 +589,7 @@ public class MainActivity extends Activity {
             String albumArtist = cleanArtistName(info.getUploaderName());
 
             List<StreamInfoItem> allItems = new ArrayList<>();
-            if (info.getRelatedItems() != null) {
-                allItems.addAll(info.getRelatedItems());
-            }
+            if (info.getRelatedItems() != null) allItems.addAll(info.getRelatedItems());
             Page page = info.getNextPage();
             int extraPages = 0;
             while (page != null && extraPages < 3) {
@@ -678,7 +617,6 @@ public class MainActivity extends Activity {
                 String uploader = st.getUploaderName();
                 t.put("artist", (uploader != null && !uploader.trim().isEmpty())
                         ? cleanArtistName(uploader) : albumArtist);
-                t.put("album", albumTitle);
                 t.put("trackNumber", num++);
                 t.put("duration", st.getDuration() > 0 ? st.getDuration() : 0);
                 tracks.put(t);
@@ -724,7 +662,7 @@ public class MainActivity extends Activity {
                 for (ListLinkHandler tab : tabs) {
                     if (tab == null) continue;
                     List<String> cfs = tab.getContentFilters();
-                    String tabType = (cfs != null && !cfs.isEmpty()) ? cfs.get(0).toLowerCase() : "";
+                    String tabType = (cfs != null && !cfs.isEmpty()) ? cfs.get(0).toLowerCase(Locale.ROOT) : "";
                     boolean wantAlbums = tabType.contains("album") || tabType.contains("playlist");
                     boolean wantTracks = tabType.contains("track") || tabType.contains("video");
                     if (!wantAlbums && !wantTracks) continue;
@@ -754,8 +692,6 @@ public class MainActivity extends Activity {
                                 tr.put("remoteId", vid);
                                 tr.put("title", s.getName() != null ? s.getName().trim() : "Без названия");
                                 tr.put("artist", artistName);
-                                tr.put("album", "Синглы");
-                                tr.put("trackNumber", 0);
                                 tr.put("duration", s.getDuration());
                                 tracks.put(tr);
                             }
@@ -805,7 +741,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // --- ОТБОР ПОТОКОВ, ЧАНК-СКАЧИВАНИЕ, РЕМУКС И ПУБЛИКАЦИЯ ---
+    // --- СКАЧИВАНИЕ СТРОГО В КОРЕНЬ music/shard ---
 
     private List<StreamCandidate> extractStreamCandidates(StreamInfo info) {
         List<StreamCandidate> m4a = new ArrayList<>();
@@ -821,8 +757,8 @@ public class MainActivity extends Activity {
                 if (u == null || u.isEmpty() || !seenUrls.add(u)) continue;
 
                 MediaFormat fmt = a.getFormat();
-                String codec = a.getCodec() != null ? a.getCodec().toLowerCase() : "";
-                String mime = (fmt != null && fmt.getMimeType() != null) ? fmt.getMimeType().toLowerCase() : "";
+                String codec = a.getCodec() != null ? a.getCodec().toLowerCase(Locale.ROOT) : "";
+                String mime = (fmt != null && fmt.getMimeType() != null) ? fmt.getMimeType().toLowerCase(Locale.ROOT) : "";
                 int br = a.getAverageBitrate();
 
                 if (fmt == MediaFormat.M4A || mime.contains("mp4") || codec.contains("mp4a")) {
@@ -844,7 +780,6 @@ public class MainActivity extends Activity {
         ordered.addAll(m4a);
         ordered.addAll(opus);
 
-        // Запасной прогрессивный MP4 (минимальное разрешение), если аудиопотоки закрыты po_token
         if (ordered.isEmpty() && info.getVideoStreams() != null) {
             List<VideoStream> vids = new ArrayList<>();
             for (VideoStream v : info.getVideoStreams()) {
@@ -886,21 +821,15 @@ public class MainActivity extends Activity {
         try (FileOutputStream fos = new FileOutputStream(targetFile, false)) {
             byte[] buf = new byte[16384];
             while (totalLen < 0 || offset < totalLen) {
-                if (downloadGen.get() != myGen) {
-                    throw new IOException("CANCELLED");
-                }
+                if (downloadGen.get() != myGen) throw new IOException("CANCELLED");
                 long rangeEnd = offset + CHUNK_SIZE - 1;
-                if (totalLen > 0 && rangeEnd >= totalLen) {
-                    rangeEnd = totalLen - 1;
-                }
+                if (totalLen > 0 && rangeEnd >= totalLen) rangeEnd = totalLen - 1;
 
                 IOException lastErr = null;
                 boolean chunkOk = false;
 
                 for (int attempt = 0; attempt < 2 && !chunkOk; attempt++) {
-                    if (downloadGen.get() != myGen) {
-                        throw new IOException("CANCELLED");
-                    }
+                    if (downloadGen.get() != myGen) throw new IOException("CANCELLED");
                     okhttp3.Request req = new okhttp3.Request.Builder()
                             .url(streamUrl)
                             .header("User-Agent", USER_AGENT)
@@ -917,29 +846,21 @@ public class MainActivity extends Activity {
                             chunkOk = true;
                             break;
                         }
-                        if (code == 403 || code == 410 || code == 404) {
-                            throw new IOException("HTTP " + code);
-                        }
-                        if (code != 200 && code != 206) {
-                            throw new IOException("HTTP " + code);
-                        }
+                        if (code != 200 && code != 206) throw new IOException("HTTP " + code);
                         String ct = resp.header("Content-Type");
-                        if (ct != null && (ct.toLowerCase().contains("text/html") || ct.toLowerCase().contains("application/json"))) {
+                        if (ct != null && (ct.toLowerCase(Locale.ROOT).contains("text/html")
+                                || ct.toLowerCase(Locale.ROOT).contains("application/json"))) {
                             throw new IOException("Сервер отдал не аудио");
                         }
                         if (code == 206) {
                             String cr = resp.header("Content-Range");
                             if (cr != null) {
                                 Matcher m = PAT_CONTENT_RANGE.matcher(cr);
-                                if (m.find()) {
-                                    totalLen = Long.parseLong(m.group(3));
-                                }
+                                if (m.find()) totalLen = Long.parseLong(m.group(3));
                             }
                         }
+                        if (resp.body() == null) throw new IOException("Пустой ответ");
 
-                        if (resp.body() == null) {
-                            throw new IOException("Пустой ответ");
-                        }
                         long readChunk = 0;
                         try (InputStream is = resp.body().byteStream()) {
                             int n;
@@ -952,17 +873,13 @@ public class MainActivity extends Activity {
                                 readChunk += n;
                             }
                         }
-
                         offset += readChunk;
-                        if (code == 200 || readChunk == 0) {
-                            totalLen = offset;
-                        }
+                        if (code == 200 || readChunk == 0) totalLen = offset;
                         chunkOk = true;
                     } catch (IOException e) {
                         if ("CANCELLED".equals(e.getMessage()) || downloadGen.get() != myGen) {
                             throw new IOException("CANCELLED");
                         }
-                        // При 403/410 не тратим время на повтор — сразу отдаём наверх для переключения потока
                         if (e.getMessage() != null && (e.getMessage().contains("HTTP 403") || e.getMessage().contains("HTTP 410"))) {
                             throw e;
                         }
@@ -971,16 +888,11 @@ public class MainActivity extends Activity {
                         activeDownloadCall.compareAndSet(call, null);
                     }
                 }
-                if (!chunkOk) {
-                    throw lastErr != null ? lastErr : new IOException("Сбой загрузки фрагмента");
-                }
+                if (!chunkOk) throw lastErr != null ? lastErr : new IOException("Сбой загрузки");
             }
             fos.flush();
         }
-
-        if (offset < 1024) {
-            throw new IOException("Пустой аудиофайл");
-        }
+        if (offset < 1024) throw new IOException("Пустой аудиофайл");
         return offset;
     }
 
@@ -1000,9 +912,7 @@ public class MainActivity extends Activity {
                     break;
                 }
             }
-            if (audioTrack < 0 || trackFormat == null) {
-                throw new IOException("Аудиодорожка не найдена");
-            }
+            if (audioTrack < 0 || trackFormat == null) throw new IOException("Аудиодорожка не найдена");
             extractor.selectTrack(audioTrack);
             int outputFormat = (isOpus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
                     ? MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG
@@ -1023,8 +933,7 @@ public class MainActivity extends Activity {
                 if (pts < lastPts) pts = lastPts;
                 lastPts = pts;
                 int flags = (extractor.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_SYNC) != 0
-                        ? MediaCodec.BUFFER_FLAG_KEY_FRAME
-                        : 0;
+                        ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                 info.set(0, sampleSize, pts, flags);
                 muxer.writeSampleData(outTrack, buffer, info);
                 extractor.advance();
@@ -1041,31 +950,33 @@ public class MainActivity extends Activity {
         }
     }
 
-    private SavedAsset publishAudioFile(File readyFile, String artistDir, String albumDir, String fileName, String mime)
+    private PublishedTrack publishToShardRoot(File readyFile, String fileName, String mime, String title, String artist)
             throws IOException {
         long size = readyFile.length();
-        String folderPath = artistDir + "/" + albumDir;
+        ensureShardFolder();
 
-        // На Android 10+ сохраняем прямо в общую Music/Shard/Автор/Альбом через MediaStore
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                ContentResolver cr = getContentResolver();
-                ContentValues values = new ContentValues();
-                values.put(MediaStore.Audio.Media.DISPLAY_NAME, fileName);
-                values.put(MediaStore.Audio.Media.MIME_TYPE, mime);
-                values.put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Shard/" + folderPath);
-                values.put(MediaStore.Audio.Media.IS_PENDING, 1);
+            ContentResolver cr = getContentResolver();
+            Uri collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            String[] relCandidates = new String[]{"music/shard", Environment.DIRECTORY_MUSIC + "/shard"};
+            for (String rel : relCandidates) {
+                try {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Audio.Media.DISPLAY_NAME, fileName);
+                    values.put(MediaStore.Audio.Media.TITLE, title);
+                    values.put(MediaStore.Audio.Media.ARTIST, artist);
+                    values.put(MediaStore.Audio.Media.MIME_TYPE, mime);
+                    values.put(MediaStore.Audio.Media.RELATIVE_PATH, rel);
+                    values.put(MediaStore.Audio.Media.IS_PENDING, 1);
 
-                Uri uri = cr.insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
-                if (uri != null) {
+                    Uri uri = cr.insert(collection, values);
+                    if (uri == null) continue;
                     try (OutputStream os = cr.openOutputStream(uri);
                          FileInputStream fis = new FileInputStream(readyFile)) {
                         if (os == null) throw new IOException("Не удалось открыть поток записи");
                         byte[] buf = new byte[16384];
                         int n;
-                        while ((n = fis.read(buf)) != -1) {
-                            os.write(buf, 0, n);
-                        }
+                        while ((n = fis.read(buf)) != -1) os.write(buf, 0, n);
                         os.flush();
                     } catch (Exception e) {
                         try {
@@ -1079,32 +990,31 @@ public class MainActivity extends Activity {
                     cr.update(uri, done, null, null);
 
                     long mediaId = ContentUris.parseId(uri);
-                    String nativeUrl = "https://" + VIRTUAL_HOST + "/media/" + mediaId;
-                    return new SavedAsset(nativeUrl, "media:" + mediaId, folderPath, fileName, mime, size);
+                    return new PublishedTrack(mediaId, null, fileName, mime, size);
+                } catch (IllegalArgumentException ignored) {
+                    // Android может требовать регистр Music/shard в MediaStore — пробуем второй вариант
                 }
-            } catch (Exception ignored) {
-                // Фоллбэк в папку приложения ниже
             }
         }
 
-        File targetDir = new File(new File(getShardMusicRoot(), artistDir), albumDir);
-        if (!targetDir.exists()) targetDir.mkdirs();
-        File finalFile = new File(targetDir, fileName);
-        if (finalFile.exists()) finalFile.delete();
-        if (!readyFile.renameTo(finalFile)) {
-            try (FileInputStream fis = new FileInputStream(readyFile);
-                 FileOutputStream fos = new FileOutputStream(finalFile)) {
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = fis.read(buf)) != -1) {
-                    fos.write(buf, 0, n);
-                }
-                fos.flush();
-            }
+        File rootDir = getRootMusicShardDir();
+        if (!rootDir.exists()) rootDir.mkdirs();
+        File target = new File(rootDir, fileName);
+        int copy = 1;
+        String nameNoExt = fileName.contains(".") ? fileName.substring(0, fileName.lastIndexOf('.')) : fileName;
+        String ext = fileName.contains(".") ? fileName.substring(fileName.lastIndexOf('.')) : "";
+        while (target.exists()) {
+            target = new File(rootDir, nameNoExt + " (" + (copy++) + ")" + ext);
         }
-        String relPath = folderPath + "/" + fileName;
-        String nativeUrl = "https://" + VIRTUAL_HOST + "/file?p=" + URLEncoder.encode(relPath, "UTF-8");
-        return new SavedAsset(nativeUrl, relPath, folderPath, fileName, mime, finalFile.length());
+        try (FileInputStream fis = new FileInputStream(readyFile);
+             FileOutputStream fos = new FileOutputStream(target)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fis.read(buf)) != -1) fos.write(buf, 0, n);
+            fos.flush();
+        }
+        MediaScannerConnection.scanFile(this, new String[]{target.getAbsolutePath()}, new String[]{mime}, null);
+        return new PublishedTrack(-1L, target.getAbsolutePath(), target.getName(), mime, target.length());
     }
 
     private WebResourceResponse handleYtDownloadRequest(Uri uri) {
@@ -1121,19 +1031,13 @@ public class MainActivity extends Activity {
         try {
             ensureNewPipeInit();
             StreamInfo info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=" + videoId);
-            if (downloadGen.get() != myGen) {
-                return errorJson(499, "Загрузка отменена");
-            }
+            if (downloadGen.get() != myGen) return errorJson(499, "Загрузка отменена");
 
             List<StreamCandidate> candidates = extractStreamCandidates(info);
-            if (candidates.isEmpty()) {
-                return errorJson(502, "Нет доступных аудиопотоков");
-            }
+            if (candidates.isEmpty()) return errorJson(502, "Нет доступных аудиопотоков");
 
             String reqTitle = uri.getQueryParameter("title");
             String reqArtist = uri.getQueryParameter("artist");
-            String reqAlbum = uri.getQueryParameter("album");
-            int trackNum = parseClampedInt(uri.getQueryParameter("num"), 0, 0, 9999);
 
             String title = (reqTitle != null && !reqTitle.trim().isEmpty())
                     ? reqTitle.trim()
@@ -1143,54 +1047,38 @@ public class MainActivity extends Activity {
                             ? reqArtist
                             : info.getUploaderName()
             );
-            String album = (reqAlbum != null && !reqAlbum.trim().isEmpty())
-                    ? reqAlbum.trim()
-                    : "Синглы";
 
-            String artistDir = sanitizePathPart(artist, "Unknown");
-            String albumDir = sanitizePathPart(album, "Синглы");
-            String numPrefix = trackNum > 0 ? String.format("%02d - ", trackNum) : "";
-            String baseName = numPrefix + sanitizePathPart(title, videoId);
-
-            StreamCandidate downloadedCandidate = null;
+            StreamCandidate downloaded = null;
             StringBuilder dlErrs = new StringBuilder();
-
-            // Перебираем ВСЕ потоки, как в Aurora: при 403/сбое сразу берём следующий
             for (StreamCandidate cand : candidates) {
-                if (downloadGen.get() != myGen) {
-                    return errorJson(499, "Загрузка отменена");
-                }
+                if (downloadGen.get() != myGen) return errorJson(499, "Загрузка отменена");
                 if (srcFile.exists()) srcFile.delete();
                 try {
                     downloadStreamChunked(cand.url, srcFile, myGen);
-                    downloadedCandidate = cand;
+                    downloaded = cand;
                     break;
                 } catch (IOException e) {
-                    if ("CANCELLED".equals(e.getMessage())) {
-                        return errorJson(499, "Загрузка отменена");
-                    }
+                    if ("CANCELLED".equals(e.getMessage())) return errorJson(499, "Загрузка отменена");
                     if (dlErrs.length() > 0) dlErrs.append("; ");
                     dlErrs.append(safeMsg(e));
                 }
             }
-
-            if (downloadedCandidate == null) {
+            if (downloaded == null) {
                 return errorJson(502, dlErrs.length() > 0 ? dlErrs.toString() : "Не удалось скачать поток");
             }
 
-            // Ремуксим в чистый контейнер (M4A или OGG) для мгновенной перемотки
             File readyFile = srcFile;
-            String ext = downloadedCandidate.isOpus ? "webm" : "m4a";
-            String mime = downloadedCandidate.isOpus ? "audio/webm" : "audio/mp4";
+            String ext = downloaded.isOpus ? "webm" : "m4a";
+            String mime = downloaded.isOpus ? "audio/webm" : "audio/mp4";
 
-            boolean canRemux = !downloadedCandidate.isOpus || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
+            boolean canRemux = !downloaded.isOpus || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q;
             if (canRemux) {
                 if (muxFile.exists()) muxFile.delete();
                 try {
-                    remuxAudio(srcFile, muxFile, downloadedCandidate.isOpus);
+                    remuxAudio(srcFile, muxFile, downloaded.isOpus);
                     if (muxFile.exists() && muxFile.length() > 1024) {
                         readyFile = muxFile;
-                        if (downloadedCandidate.isOpus) {
+                        if (downloaded.isOpus) {
                             ext = "ogg";
                             mime = "audio/ogg";
                         } else {
@@ -1199,25 +1087,27 @@ public class MainActivity extends Activity {
                         }
                     }
                 } catch (Exception ignored) {
-                    // Если контейнер нестандартный — отдаём исходный скачанный файл
                     readyFile = srcFile;
                 }
             }
 
-            String fileName = baseName + "." + ext;
-            SavedAsset saved = publishAudioFile(readyFile, artistDir, albumDir, fileName, mime);
+            String base = artist.equals("Неизвестный исполнитель")
+                    ? sanitizeFileName(title, videoId)
+                    : sanitizeFileName(artist + " - " + title, videoId);
+            String fileName = base + "." + ext;
+
+            PublishedTrack saved = publishToShardRoot(readyFile, fileName, mime, title, artist);
 
             JSONObject res = new JSONObject();
             res.put("ok", true);
-            res.put("nativePath", saved.nativePath);
-            res.put("relPath", saved.relPath);
-            res.put("folderPath", saved.folderPath);
+            res.put("mediaId", saved.mediaId);
+            res.put("filePath", saved.filePath != null ? saved.filePath : "");
             res.put("fileName", saved.fileName);
             res.put("mime", saved.mime);
             res.put("size", saved.size);
             res.put("title", title);
             res.put("artist", artist);
-            res.put("album", album);
+            res.put("playlist", "");
             res.put("duration", (int) Math.max(0, info.getDuration()));
             return jsonResponse(200, res.toString());
         } catch (Throwable t) {
@@ -1228,150 +1118,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // --- РАЗДАЧА ФАЙЛОВ И MEDIASTORE С ПОДДЕРЖКОЙ RANGE ---
-
-    private String getRangeHeader(WebResourceRequest request) {
-        Map<String, String> headers = request.getRequestHeaders();
-        if (headers == null) return null;
-        for (Map.Entry<String, String> e : headers.entrySet()) {
-            if ("range".equalsIgnoreCase(e.getKey())) {
-                return e.getValue();
-            }
-        }
-        return null;
-    }
-
-    private String guessAudioMime(String path) {
-        String low = path != null ? path.toLowerCase() : "";
-        if (low.endsWith(".mp3")) return "audio/mpeg";
-        if (low.endsWith(".m4a") || low.endsWith(".mp4") || low.endsWith(".aac")) return "audio/mp4";
-        if (low.endsWith(".webm") || low.endsWith(".opus")) return "audio/webm";
-        if (low.endsWith(".ogg")) return "audio/ogg";
-        if (low.endsWith(".flac")) return "audio/flac";
-        if (low.endsWith(".wav")) return "audio/wav";
-        return "audio/mp4";
-    }
-
-    private WebResourceResponse buildRangedResponse(
-            InputStream stream,
-            Closeable extraCloseable,
-            long totalLen,
-            String mime,
-            String rangeHeader
-    ) throws IOException {
-        Map<String, String> headers = new HashMap<>();
-        headers.put("Accept-Ranges", "bytes");
-        headers.put("Cache-Control", "no-store");
-
-        if (totalLen > 0 && rangeHeader != null) {
-            Matcher m = PAT_RANGE.matcher(rangeHeader);
-            if (m.find()) {
-                String startStr = m.group(1);
-                String endStr = m.group(2);
-                long start = (startStr != null && !startStr.isEmpty()) ? Long.parseLong(startStr) : 0L;
-                long end = (endStr != null && !endStr.isEmpty()) ? Long.parseLong(endStr) : (totalLen - 1L);
-                if (start < 0) start = 0;
-                if (end >= totalLen) end = totalLen - 1L;
-                if (start > end) {
-                    try {
-                        stream.close();
-                    } catch (Exception ignored) {
-                    }
-                    if (extraCloseable != null) {
-                        try {
-                            extraCloseable.close();
-                        } catch (Exception ignored) {
-                        }
-                    }
-                    return new WebResourceResponse("text/plain", "UTF-8", 416, "Range Not Satisfiable",
-                            headers, new ByteArrayInputStream(new byte[0]));
-                }
-                long skipped = 0;
-                while (skipped < start) {
-                    long s = stream.skip(start - skipped);
-                    if (s <= 0) break;
-                    skipped += s;
-                }
-                long len = end - start + 1L;
-                headers.put("Content-Range", "bytes " + start + "-" + end + "/" + totalLen);
-                headers.put("Content-Length", String.valueOf(len));
-                return new WebResourceResponse(mime, null, 206, "Partial Content",
-                        headers, new BoundedInputStream(stream, len, extraCloseable));
-            }
-        }
-
-        if (totalLen > 0) {
-            headers.put("Content-Length", String.valueOf(totalLen));
-        }
-        InputStream wrapped = extraCloseable == null ? stream : new FilterInputStream(stream) {
-            @Override
-            public void close() throws IOException {
-                try {
-                    super.close();
-                } finally {
-                    try {
-                        extraCloseable.close();
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        };
-        return new WebResourceResponse(mime, null, 200, "OK", headers, wrapped);
-    }
-
-    private WebResourceResponse handleLocalFileRequest(WebResourceRequest request, Uri uri) {
-        String relPath = uri.getQueryParameter("p");
-        if (relPath == null || relPath.isEmpty() || relPath.contains("..")) {
-            return notFoundResponse();
-        }
-        try {
-            File root = getShardMusicRoot().getCanonicalFile();
-            File target = new File(root, relPath).getCanonicalFile();
-            if (!target.getPath().startsWith(root.getPath()) || !target.isFile()) {
-                return notFoundResponse();
-            }
-            FileInputStream fis = new FileInputStream(target);
-            return buildRangedResponse(fis, null, target.length(), guessAudioMime(target.getName()), getRangeHeader(request));
-        } catch (Exception e) {
-            return notFoundResponse();
-        }
-    }
-
-    private WebResourceResponse handleMediaStoreRequest(WebResourceRequest request, long mediaId) {
-        if (mediaId <= 0) return notFoundResponse();
-        Uri audioUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId);
-        try {
-            ContentResolver cr = getContentResolver();
-            String mime = cr.getType(audioUri);
-            if (mime == null || mime.isEmpty()) mime = "audio/mp4";
-            AssetFileDescriptor afd = cr.openAssetFileDescriptor(audioUri, "r");
-            if (afd == null) return notFoundResponse();
-            long len = afd.getLength();
-            InputStream is = afd.createInputStream();
-            return buildRangedResponse(is, afd, len, mime, getRangeHeader(request));
-        } catch (Exception e) {
-            return notFoundResponse();
-        }
-    }
-
-    private boolean deleteLocalFileInternal(String relPath) {
-        if (relPath == null || relPath.isEmpty() || relPath.contains("..")) return false;
-        try {
-            if (relPath.startsWith("media:")) {
-                long id = Long.parseLong(relPath.substring(6));
-                Uri uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
-                return getContentResolver().delete(uri, null, null) > 0;
-            }
-            File root = getShardMusicRoot().getCanonicalFile();
-            File target = new File(root, relPath).getCanonicalFile();
-            if (!target.getPath().startsWith(root.getPath()) || !target.isFile()) return false;
-            return target.delete();
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    // --- ПРАВА И СКАНИРОВАНИЕ MEDIASTORE ---
+    // --- ПРАВА И СКАНИРОВАНИЕ music/shard ---
 
     private String getAudioPermissionName() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -1384,167 +1131,164 @@ public class MainActivity extends Activity {
         return checkSelfPermission(getAudioPermissionName()) == PackageManager.PERMISSION_GRANTED;
     }
 
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_AUDIO_PERM) {
-            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            evalJs("window.onShardPermissionResult && window.onShardPermissionResult(" + granted + ")");
+    private void requestNeededPermissions() {
+        List<String> perms = new ArrayList<>();
+        if (!hasAudioPermission()) perms.add(getAudioPermissionName());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (perms.isEmpty()) {
+            evalJs("window.onShardPermissionResult && window.onShardPermissionResult(true)");
+        } else {
+            requestPermissions(perms.toArray(new String[0]), REQ_PERMS);
         }
     }
 
-    private void scanMediaStoreAsync(int minDurationSec) {
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERMS) {
+            evalJs("window.onShardPermissionResult && window.onShardPermissionResult(" + hasAudioPermission() + ")");
+        }
+    }
+
+    private String extractShardPlaylistFromRelPath(String relPath) {
+        if (relPath == null) return null;
+        String norm = relPath.replace('\\', '/');
+        String low = norm.toLowerCase(Locale.ROOT);
+        if (!low.startsWith("music/shard")) return null;
+        if (low.equals("music/shard") || low.equals("music/shard/")) return "";
+        if (!low.startsWith("music/shard/")) return null;
+        String rest = norm.substring("music/shard/".length());
+        while (rest.startsWith("/")) rest = rest.substring(1);
+        while (rest.endsWith("/")) rest = rest.substring(0, rest.length() - 1);
+        if (rest.isEmpty()) return "";
+        int slash = rest.indexOf('/');
+        return slash > 0 ? rest.substring(0, slash) : rest;
+    }
+
+    private String extractShardPlaylistFromFullPath(String fullPath) {
+        if (fullPath == null) return null;
+        String norm = fullPath.replace('\\', '/');
+        String low = norm.toLowerCase(Locale.ROOT);
+        int idx = low.indexOf("/music/shard/");
+        if (idx < 0) return null;
+        String rest = norm.substring(idx + "/music/shard/".length());
+        int lastSlash = rest.lastIndexOf('/');
+        if (lastSlash <= 0) return "";
+        String subDir = rest.substring(0, lastSlash);
+        int firstSlash = subDir.indexOf('/');
+        return firstSlash > 0 ? subDir.substring(0, firstSlash) : subDir;
+    }
+
+    private void scanShardFolderAsync() {
+        ensureShardFolder();
         if (!hasAudioPermission()) {
             evalJs("window.onShardPermissionResult && window.onShardPermissionResult(false)");
             return;
         }
         ioExecutor.execute(() -> {
-            JSONArray result = new JSONArray();
+            JSONArray tracksArr = new JSONArray();
+            Set<String> playlistsSet = new HashSet<>();
+
+            // Подхватываем папки напрямую (включая пустые), если ОС позволяет их увидеть
+            try {
+                File root = getRootMusicShardDir();
+                File[] dirs = root.listFiles(File::isDirectory);
+                if (dirs != null) {
+                    for (File d : dirs) {
+                        String name = d.getName();
+                        if (name != null && !name.startsWith(".")) playlistsSet.add(name);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
             ContentResolver resolver = getContentResolver();
             Uri uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
-            String[] projection = new String[]{
-                    MediaStore.Audio.Media._ID,
-                    MediaStore.Audio.Media.TITLE,
-                    MediaStore.Audio.Media.ARTIST,
-                    MediaStore.Audio.Media.ALBUM,
-                    MediaStore.Audio.Media.TRACK,
-                    MediaStore.Audio.Media.DURATION,
-                    MediaStore.Audio.Media.DISPLAY_NAME,
-                    MediaStore.Audio.Media.SIZE,
-                    MediaStore.Audio.Media.DATE_ADDED,
-                    MediaStore.Audio.Media.IS_RINGTONE,
-                    MediaStore.Audio.Media.IS_NOTIFICATION,
-                    MediaStore.Audio.Media.IS_ALARM
-            };
-            String sortOrder = MediaStore.Audio.Media.DATE_ADDED + " DESC";
-            long minMs = Math.max(0, minDurationSec) * 1000L;
+            List<String> projList = new ArrayList<>();
+            projList.add(MediaStore.Audio.Media._ID);
+            projList.add(MediaStore.Audio.Media.TITLE);
+            projList.add(MediaStore.Audio.Media.ARTIST);
+            projList.add(MediaStore.Audio.Media.DURATION);
+            projList.add(MediaStore.Audio.Media.DISPLAY_NAME);
+            projList.add(MediaStore.Audio.Media.SIZE);
+            projList.add(MediaStore.Audio.Media.DATE_ADDED);
+            projList.add(MediaStore.Audio.Media.DATA);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                projList.add(MediaStore.Audio.Media.RELATIVE_PATH);
+            }
 
-            try (Cursor cursor = resolver.query(uri, projection, null, null, sortOrder)) {
+            String sortOrder = MediaStore.Audio.Media.DATE_ADDED + " DESC";
+            try (Cursor cursor = resolver.query(uri, projList.toArray(new String[0]), null, null, sortOrder)) {
                 if (cursor != null) {
                     int colId = cursor.getColumnIndex(MediaStore.Audio.Media._ID);
                     int colTitle = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE);
                     int colArtist = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST);
-                    int colAlbum = cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM);
-                    int colTrack = cursor.getColumnIndex(MediaStore.Audio.Media.TRACK);
-                    int colDuration = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION);
+                    int colDur = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION);
                     int colName = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME);
                     int colSize = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE);
                     int colAdded = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED);
-                    int colRing = cursor.getColumnIndex(MediaStore.Audio.Media.IS_RINGTONE);
-                    int colNotif = cursor.getColumnIndex(MediaStore.Audio.Media.IS_NOTIFICATION);
-                    int colAlarm = cursor.getColumnIndex(MediaStore.Audio.Media.IS_ALARM);
+                    int colData = cursor.getColumnIndex(MediaStore.Audio.Media.DATA);
+                    int colRel = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                            ? cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH) : -1;
 
                     while (cursor.moveToNext()) {
-                        int isRing = colRing >= 0 ? cursor.getInt(colRing) : 0;
-                        int isNotif = colNotif >= 0 ? cursor.getInt(colNotif) : 0;
-                        int isAlarm = colAlarm >= 0 ? cursor.getInt(colAlarm) : 0;
-                        if (isRing != 0 || isNotif != 0 || isAlarm != 0) continue;
+                        String playlist = null;
+                        if (colRel >= 0) {
+                            playlist = extractShardPlaylistFromRelPath(cursor.getString(colRel));
+                        }
+                        if (playlist == null && colData >= 0) {
+                            playlist = extractShardPlaylistFromFullPath(cursor.getString(colData));
+                        }
+                        if (playlist == null) continue;
 
-                        long durationMs = colDuration >= 0 ? cursor.getLong(colDuration) : 0;
-                        if (durationMs < minMs || durationMs <= 0) continue;
                         long size = colSize >= 0 ? cursor.getLong(colSize) : 0;
                         if (size <= 0) continue;
 
                         long id = colId >= 0 ? cursor.getLong(colId) : 0;
+                        long durMs = colDur >= 0 ? cursor.getLong(colDur) : 0;
                         String title = colTitle >= 0 ? cursor.getString(colTitle) : "";
                         String artist = colArtist >= 0 ? cursor.getString(colArtist) : "";
-                        String album = colAlbum >= 0 ? cursor.getString(colAlbum) : "";
-                        int rawTrack = colTrack >= 0 ? cursor.getInt(colTrack) : 0;
-                        int trackNum = rawTrack > 0 ? (rawTrack % 1000) : 0;
                         String displayName = colName >= 0 ? cursor.getString(colName) : "";
                         long addedSec = colAdded >= 0 ? cursor.getLong(colAdded) : 0;
 
                         if (artist != null && "<unknown>".equalsIgnoreCase(artist.trim())) artist = "";
-                        if (album != null && "<unknown>".equalsIgnoreCase(album.trim())) album = "";
+                        if (!playlist.isEmpty()) playlistsSet.add(playlist);
 
                         JSONObject item = new JSONObject();
                         item.put("mediaId", id);
                         item.put("title", title != null ? title : "");
                         item.put("artist", artist != null ? artist : "");
-                        item.put("album", album != null && !album.trim().isEmpty() ? album.trim() : "Локальные");
-                        item.put("trackNumber", trackNum);
-                        item.put("duration", Math.max(1, (int) (durationMs / 1000L)));
-                        item.put("realFilename", displayName != null ? displayName : ("track_" + id));
+                        item.put("playlist", playlist);
+                        item.put("duration", durMs > 0 ? Math.max(1, (int) (durMs / 1000L)) : 0);
+                        item.put("fileName", displayName != null ? displayName : ("track_" + id));
                         item.put("size", size);
                         item.put("addedAt", addedSec > 0 ? addedSec * 1000L : System.currentTimeMillis());
-                        result.put(item);
+                        tracksArr.put(item);
                     }
                 }
             } catch (Exception ignored) {
             }
 
-            String b64 = Base64.encodeToString(result.toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-            mainHandler.post(() -> evalJs("window.onShardLibraryScanned && window.onShardLibraryScanned('" + b64 + "')"));
+            List<String> sortedPls = new ArrayList<>(playlistsSet);
+            Collections.sort(sortedPls, String.CASE_INSENSITIVE_ORDER);
+            JSONArray plsArr = new JSONArray();
+            for (String p : sortedPls) plsArr.put(p);
+
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("playlists", plsArr);
+                payload.put("tracks", tracksArr);
+                String b64 = Base64.encodeToString(payload.toString().getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                mainHandler.post(() -> evalJs("window.onShardLibraryScanned && window.onShardLibraryScanned('" + b64 + "')"));
+            } catch (Exception ignored) {
+            }
         });
     }
 
-    // --- ПРОКСИ НА OKHTTP (НА СЛУЧАЙ КАСТОМНОГО ЗЕРКАЛА) ---
-
-    private WebResourceResponse handleProxyRequest(Uri uri) {
-        String targetUrl = uri.getQueryParameter("url");
-        if (targetUrl == null || (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://"))) {
-            return proxyErrorResponse(400, "Bad proxy URL");
-        }
-        String customUa = uri.getQueryParameter("ua");
-        String ua = (customUa != null && !customUa.trim().isEmpty()) ? customUa.trim() : USER_AGENT;
-
-        try {
-            okhttp3.Request req = new okhttp3.Request.Builder()
-                    .url(targetUrl)
-                    .header("User-Agent", ua)
-                    .header("Accept", "*/*")
-                    .build();
-            final okhttp3.Response resp = httpClient.newCall(req).execute();
-            int status = resp.code();
-            String reason = resp.message();
-            if (reason == null || reason.trim().isEmpty()) {
-                reason = (status >= 200 && status < 300) ? "OK" : "Error";
-            }
-            String ct = resp.header("Content-Type");
-            String mime = "application/octet-stream";
-            String encoding = null;
-            if (ct != null && !ct.isEmpty()) {
-                String[] parts = ct.split(";");
-                if (parts.length > 0 && !parts[0].trim().isEmpty()) mime = parts[0].trim();
-                for (int i = 1; i < parts.length; i++) {
-                    String part = parts[i].trim();
-                    if (part.toLowerCase().startsWith("charset=")) encoding = part.substring(8).trim();
-                }
-            }
-            InputStream stream = resp.body() != null
-                    ? new FilterInputStream(resp.body().byteStream()) {
-                        @Override
-                        public void close() throws IOException {
-                            try {
-                                super.close();
-                            } finally {
-                                resp.close();
-                            }
-                        }
-                    }
-                    : new ByteArrayInputStream(new byte[0]);
-            if (resp.body() == null) resp.close();
-
-            Map<String, String> headers = new HashMap<>();
-            headers.put("Access-Control-Allow-Origin", "*");
-            headers.put("Cache-Control", "no-store");
-            return new WebResourceResponse(mime, encoding, status, reason, headers, stream);
-        } catch (Exception e) {
-            return proxyErrorResponse(502, safeMsg(e));
-        }
-    }
-
     // --- ВСПОМОГАТЕЛЬНЫЕ ---
-
-    private int parseClampedInt(String raw, int fallback, int min, int max) {
-        if (raw == null || raw.trim().isEmpty()) return fallback;
-        try {
-            int val = Integer.parseInt(raw.trim());
-            return Math.max(min, Math.min(max, val));
-        } catch (Exception e) {
-            return fallback;
-        }
-    }
 
     private String safeMsg(Throwable t) {
         if (t == null) return "Ошибка";
@@ -1578,14 +1322,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private WebResourceResponse proxyErrorResponse(int code, String message) {
-        Map<String, String> headers = new HashMap<>();
-        headers.put("Access-Control-Allow-Origin", "*");
-        headers.put("Cache-Control", "no-store");
-        byte[] body = (message != null ? message : "Proxy error").getBytes(StandardCharsets.UTF_8);
-        return new WebResourceResponse("text/plain", "UTF-8", code, "Error", headers, new ByteArrayInputStream(body));
-    }
-
     private WebResourceResponse notFoundResponse() {
         return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", null, new ByteArrayInputStream(new byte[0]));
     }
@@ -1613,13 +1349,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
         }
-        if (noisyRegistered) {
-            try {
-                unregisterReceiver(noisyReceiver);
-            } catch (Exception ignored) {
-            }
-            noisyRegistered = false;
-        }
+        ShardPlaybackService.setCallback(null);
         ioExecutor.shutdownNow();
         if (webView != null) {
             webView.destroy();
@@ -1636,25 +1366,13 @@ public class MainActivity extends Activity {
                 return super.shouldInterceptRequest(view, request);
             }
             String path = uri.getPath();
-            if (path == null || path.equals("/")) {
-                path = "/index.html";
-            }
+            if (path == null || path.equals("/")) path = "/index.html";
 
             if (path.equals("/ytsearch")) return handleYtSearchRequest(uri);
             if (path.equals("/ytsearchmore")) return handleYtSearchMoreRequest(uri);
             if (path.equals("/ytalbum")) return handleYtAlbumRequest(uri);
             if (path.equals("/ytartist")) return handleYtArtistRequest(uri);
             if (path.equals("/ytdownload")) return handleYtDownloadRequest(uri);
-            if (path.equals("/proxy")) return handleProxyRequest(uri);
-            if (path.equals("/file")) return handleLocalFileRequest(request, uri);
-            if (path.startsWith("/media/")) {
-                try {
-                    long id = Long.parseLong(path.substring(7));
-                    return handleMediaStoreRequest(request, id);
-                } catch (Exception e) {
-                    return notFoundResponse();
-                }
-            }
 
             String assetPath = path.startsWith("/") ? path.substring(1) : path;
             if (assetPath.contains("..")) return notFoundResponse();
@@ -1679,39 +1397,18 @@ public class MainActivity extends Activity {
 
     private class ShardBridge {
         @JavascriptInterface
-        public boolean isYtLoggedIn() {
-            return false;
-        }
-
-        @JavascriptInterface
-        public boolean isOnline() {
-            return isOnlineInternal();
-        }
-
-        @JavascriptInterface
-        public boolean isWifiConnected() {
-            return isWifiConnectedInternal();
-        }
-
-        @JavascriptInterface
         public boolean hasPermission() {
             return hasAudioPermission();
         }
 
         @JavascriptInterface
         public void requestPermission() {
-            mainHandler.post(() -> {
-                if (hasAudioPermission()) {
-                    evalJs("window.onShardPermissionResult && window.onShardPermissionResult(true)");
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    requestPermissions(new String[]{getAudioPermissionName()}, REQ_AUDIO_PERM);
-                }
-            });
+            mainHandler.post(MainActivity.this::requestNeededPermissions);
         }
 
         @JavascriptInterface
-        public void scanLibrary(int minDurationSec) {
-            scanMediaStoreAsync(minDurationSec);
+        public void scanLibrary() {
+            scanShardFolderAsync();
         }
 
         @JavascriptInterface
@@ -1727,8 +1424,51 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public boolean deleteLocalFile(String relPath) {
-            return deleteLocalFileInternal(relPath);
+        public void playTrack(long mediaId, String filePath, String title, String artist, int startMs, boolean autoplay, boolean shuffle) {
+            Intent i = new Intent(MainActivity.this, ShardPlaybackService.class)
+                    .setAction(ShardPlaybackService.ACTION_PLAY_TRACK)
+                    .putExtra("mediaId", mediaId)
+                    .putExtra("filePath", filePath != null ? filePath : "")
+                    .putExtra("title", title != null ? title : "")
+                    .putExtra("artist", artist != null ? artist : "")
+                    .putExtra("startMs", startMs)
+                    .putExtra("autoplay", autoplay)
+                    .putExtra("shuffle", shuffle);
+            if (autoplay && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(i);
+            } else {
+                startService(i);
+            }
+        }
+
+        @JavascriptInterface
+        public void setPlaying(boolean play) {
+            Intent i = new Intent(MainActivity.this, ShardPlaybackService.class)
+                    .setAction(play ? ShardPlaybackService.ACTION_PLAY : ShardPlaybackService.ACTION_PAUSE);
+            startService(i);
+        }
+
+        @JavascriptInterface
+        public void seekTo(int posMs) {
+            Intent i = new Intent(MainActivity.this, ShardPlaybackService.class)
+                    .setAction(ShardPlaybackService.ACTION_SEEK)
+                    .putExtra("posMs", posMs);
+            startService(i);
+        }
+
+        @JavascriptInterface
+        public void setShuffle(boolean shuffle) {
+            Intent i = new Intent(MainActivity.this, ShardPlaybackService.class)
+                    .setAction(ShardPlaybackService.ACTION_SET_SHUFFLE)
+                    .putExtra("shuffle", shuffle);
+            startService(i);
+        }
+
+        @JavascriptInterface
+        public void stopPlayback() {
+            Intent i = new Intent(MainActivity.this, ShardPlaybackService.class)
+                    .setAction(ShardPlaybackService.ACTION_STOP);
+            startService(i);
         }
 
         @JavascriptInterface
