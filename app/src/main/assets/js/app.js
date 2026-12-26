@@ -15,6 +15,14 @@
     ['random', 'Вперемешку']
   ];
 
+  const SOURCE_ORDER = ['ytm', 'yt', 'local'];
+  const SOURCE_LABEL = { ytm: 'YTM', yt: 'YT', local: 'ЛОК' };
+  const SOURCE_PLACEHOLDER = {
+    ytm: 'Поиск в YouTube Music...',
+    yt: 'Поиск в YouTube...',
+    local: 'Поиск в music/shard...'
+  };
+
   const ui = {
     openPlaylist: null,
     plQuery: '',
@@ -32,6 +40,7 @@
     searchError: '',
     searchResults: [],
     searchNextPage: null,
+    searchReqId: 0,
     remoteView: null,
     lastDlRenderSig: ''
   };
@@ -83,6 +92,7 @@
     dom.btnDlCancel = $('btn-dl-cancel');
     dom.dockTitle = $('dock-title');
     dom.dockArtist = $('dock-artist');
+    dom.btnDockDl = $('btn-dock-dl');
     dom.timeCur = $('time-cur');
     dom.timeDur = $('time-dur');
     dom.seekBar = $('seek-bar');
@@ -126,14 +136,27 @@
     const snap = Shard.Audio.getSnapshot();
     if (track) {
       dom.dockTitle.textContent = track.title;
-      dom.dockArtist.textContent = track.artist;
+      if (snap.isLoading) {
+        dom.dockArtist.textContent = `Загрузка потока · ${track.artist}`;
+      } else {
+        dom.dockArtist.textContent = track.isRemote ? `Поток · ${track.artist}` : track.artist;
+      }
+      if (track.isRemote && track.remoteId) {
+        const dlStatus = Shard.Net.isQueuedOrSaved(track.remoteId);
+        dom.btnDockDl.hidden = false;
+        dom.btnDockDl.disabled = Boolean(dlStatus);
+        dom.btnDockDl.textContent = dlStatus === 'saved' ? '✓' : (dlStatus === 'queued' ? '...' : '↓');
+      } else {
+        dom.btnDockDl.hidden = true;
+      }
     } else {
       dom.dockTitle.textContent = 'Ничего не играет';
       dom.dockArtist.textContent = st.trackOrder.length
         ? `Треков в music/shard: ${st.trackOrder.length}`
         : 'Папка music/shard';
+      dom.btnDockDl.hidden = true;
     }
-    dom.btnPlay.textContent = snap.isPlaying ? 'PAUSE' : 'PLAY';
+    dom.btnPlay.textContent = snap.isLoading ? '...' : (snap.isPlaying ? 'PAUSE' : 'PLAY');
     dom.btnShuffle.textContent = st.playback.shuffle ? 'ВПЕРЕМЕШКУ' : 'ПО ОЧЕРЕДИ';
     dom.btnShuffle.classList.toggle('is-on', st.playback.shuffle);
   }
@@ -149,6 +172,12 @@
       dom.seekBar.value = String(Math.round(ratio * 1000));
       setSeekVisual(ratio);
     }
+  }
+
+  function isRemotePlaying(remoteId, st) {
+    const cur = Shard.Store.getCurrentTrack();
+    if (!cur || !remoteId) return false;
+    return cur.remoteId === remoteId || cur.id === `yt_${remoteId}` || cur.id === st.remoteToLocal[remoteId];
   }
 
   // --- СОРТИРОВКА И ФИЛЬТРАЦИЯ ПЛЕЙЛИСТА ---
@@ -262,7 +291,7 @@
     dom.view.innerHTML = `${stripHtml}${listHtml}`;
   }
 
-  // --- ЭКРАН ПЛЕЙЛИСТА (ПАПКИ) ---
+  // --- ЭКРАН ПЛЕЙЛИСТА ---
   function renderPlaylistView(st) {
     const pl = Shard.Store.getPlaylist(ui.openPlaylist);
     if (!pl) {
@@ -328,11 +357,10 @@
     if (!btn || !icon) return;
     const has = Boolean(ui.plQuery.trim());
     btn.classList.toggle('visible', has);
-    const asCross = ui.plSearchMode && has;
-    icon.innerHTML = searchIconSvg(asCross);
+    icon.innerHTML = searchIconSvg(ui.plSearchMode && has);
   }
 
-  // --- ЭКРАН ПОИСКА ---
+  // --- ЭКРАН ПОИСКА (YTM / YT / ЛОК) ---
   function dlButtonHtml(remoteId, actionAttr) {
     const status = Shard.Net.isQueuedOrSaved(remoteId);
     if (status === 'saved') return `<button class="btn btn--sm btn--muted" disabled>✓</button>`;
@@ -340,7 +368,59 @@
     return `<button class="btn btn--sm" ${actionAttr}>↓</button>`;
   }
 
-  function renderRemoteAlbumView() {
+  function getLocalSearchMatches(st) {
+    const q = ui.searchQuery.trim().toLowerCase();
+    if (!q) return { playlists: [], trackIds: [] };
+    const playlists = st.playlists.filter((p) => p.name.toLowerCase().includes(q));
+    const trackIds = st.trackOrder.filter((id) => {
+      const t = st.tracks[id];
+      return t && (
+        t.title.toLowerCase().includes(q) ||
+        t.artist.toLowerCase().includes(q) ||
+        (t.playlist && t.playlist.toLowerCase().includes(q))
+      );
+    });
+    return { playlists, trackIds };
+  }
+
+  function buildLocalSearchBodyHtml(st) {
+    const q = ui.searchQuery.trim();
+    if (!q) {
+      return `<div class="empty-note">Введи название трека, исполнителя или плейлиста из <b>music/shard</b>.</div>`;
+    }
+    const { playlists, trackIds } = getLocalSearchMatches(st);
+    if (!playlists.length && !trackIds.length) {
+      return `<div class="empty-note">В music/shard ничего не найдено.</div>`;
+    }
+    const curId = st.playback.currentTrackId;
+    const plHtml = playlists.length
+      ? `
+        <div class="sub-heading">Плейлисты (${playlists.length})</div>
+        <div class="list">
+          ${playlists.map((pl) => `
+            <div class="track-row" data-action="open-pl-from-search" data-pl="${encodeURIComponent(pl.name)}">
+              <div class="row-main">
+                <div class="row-title">${escapeHtml(clip15(pl.name))}</div>
+                <div class="row-sub">Плейлист · ${pl.trackIds.length} тр.</div>
+              </div>
+              <div class="row-tools"><span class="btn btn--sm">→</span></div>
+            </div>
+          `).join('')}
+        </div>
+      `
+      : '';
+    const trHtml = trackIds.length
+      ? `
+        ${playlists.length ? `<div class="sub-heading">Треки (${trackIds.length})</div>` : ''}
+        <div class="list">
+          ${trackIds.map((id, idx) => buildTrackRow(st.tracks[id], idx, curId, 'play-local-search')).join('')}
+        </div>
+      `
+      : '';
+    return `${plHtml}${trHtml}`;
+  }
+
+  function renderRemoteAlbumView(st) {
     const alb = ui.remoteView.data;
     const notSavedCount = alb.tracks.filter((t) => !Shard.Net.isQueuedOrSaved(t.remoteId)).length;
     const dlAllBtn = notSavedCount > 0
@@ -348,8 +428,8 @@
       : `<button class="btn btn--sm btn--muted" disabled>В базе</button>`;
     const listHtml = alb.tracks.length
       ? alb.tracks.map((t, idx) => `
-          <div class="track-row">
-            <div class="row-main">
+          <div class="track-row ${isRemotePlaying(t.remoteId, st) ? 'is-playing' : ''}">
+            <div class="row-main" data-action="play-remote-album" data-idx="${idx}">
               <div class="row-title">${String(t.trackNumber || idx + 1).padStart(2, '0')}. ${escapeHtml(t.title)}</div>
               <div class="row-sub">${escapeHtml(t.artist)}${t.duration ? ' · ' + formatTime(t.duration) : ''}</div>
             </div>
@@ -369,7 +449,7 @@
     `;
   }
 
-  function renderRemoteArtistView() {
+  function renderRemoteArtistView(st) {
     const view = ui.remoteView;
     const art = view.data;
     const sel = view.selectedIds;
@@ -396,8 +476,8 @@
       : `<div class="row-sub">Альбомы не найдены.</div>`;
     const tracksHtml = art.tracks.length
       ? art.tracks.map((t, idx) => `
-          <div class="track-row">
-            <div class="row-main">
+          <div class="track-row ${isRemotePlaying(t.remoteId, st) ? 'is-playing' : ''}">
+            <div class="row-main" data-action="play-remote-artist" data-idx="${idx}">
               <div class="row-title">${escapeHtml(t.title)}</div>
               <div class="row-sub">${t.duration ? formatTime(t.duration) : 'Трек'}</div>
             </div>
@@ -413,23 +493,26 @@
         ${art.albums.length && !view.selectMode ? `<button class="btn btn--sm" data-action="artist-toggle-select">Выбрать</button>` : ''}
       </div>
       ${batchControls}
-      <div class="sub-heading">Альбомы (${art.albums.length})</div>
+      <div class="sub-heading">Релизы и альбомы (${art.albums.length})</div>
       <div class="list">${albumsHtml}</div>
       ${tracksHtml ? `<div class="sub-heading">Треки (${art.tracks.length})</div><div class="list">${tracksHtml}</div>` : ''}
     `;
   }
 
   function renderSearchView(st) {
-    if (ui.remoteView) {
-      if (ui.remoteView.type === 'album') { renderRemoteAlbumView(); return; }
-      if (ui.remoteView.type === 'artist') { renderRemoteArtistView(); return; }
+    const source = st.settings.searchSource || 'ytm';
+    if (source !== 'local' && ui.remoteView) {
+      if (ui.remoteView.type === 'album') { renderRemoteAlbumView(st); return; }
+      if (ui.remoteView.type === 'artist') { renderRemoteArtistView(st); return; }
     }
-    const isYtm = st.settings.searchSource !== 'yt';
+
     const hasQuery = Boolean(ui.searchQuery.trim());
-    const asCross = ui.searchMode && hasQuery;
+    const asCross = (source === 'local' || ui.searchMode) && hasQuery;
 
     let bodyHtml = '';
-    if (ui.searchLoading) {
+    if (source === 'local') {
+      bodyHtml = `<div id="local-search-body">${buildLocalSearchBodyHtml(st)}</div>`;
+    } else if (ui.searchLoading) {
       bodyHtml = `<div class="empty-note">Ищу...</div>`;
     } else if (ui.searchError && ui.searchResults.length === 0) {
       bodyHtml = `<div class="empty-note">${escapeHtml(ui.searchError)}</div>`;
@@ -440,8 +523,8 @@
       bodyHtml = `<div class="list">` + ui.searchResults.map((item, idx) => {
         if (item.kind === 'track') {
           return `
-            <div class="track-row">
-              <div class="row-main">
+            <div class="track-row ${isRemotePlaying(item.remoteId, st) ? 'is-playing' : ''}">
+              <div class="row-main" data-action="play-remote-search" data-idx="${idx}">
                 <div class="row-title">${escapeHtml(item.title)}</div>
                 <div class="row-sub">${escapeHtml(item.artist)}${item.duration ? ' · ' + formatTime(item.duration) : ''}</div>
               </div>
@@ -473,26 +556,32 @@
     } else if (ui.searchQuery && ui.searchMode) {
       bodyHtml = `<div class="empty-note">Ничего не найдено.</div>`;
     } else {
-      bodyHtml = `<div class="empty-note">Всё скачивается прямо в корень <b>music/shard</b>.</div>`;
+      bodyHtml = `<div class="empty-note">Нажми на трек, чтобы послушать поток, или на ↓ — чтобы скачать в <b>music/shard</b>.</div>`;
     }
+
+    const subtabsHtml = source === 'local'
+      ? ''
+      : `
+        <div class="subtabs">
+          <button type="button" class="subtab ${ui.searchTab === 'tracks' ? 'is-active' : ''}" data-action="search-tab" data-kind="tracks">Треки</button>
+          <button type="button" class="subtab ${ui.searchTab === 'albums' ? 'is-active' : ''}" data-action="search-tab" data-kind="albums">Альбомы</button>
+          <button type="button" class="subtab ${ui.searchTab === 'artists' ? 'is-active' : ''}" data-action="search-tab" data-kind="artists">Авторы</button>
+        </div>
+      `;
 
     dom.view.innerHTML = `
       <form class="search-row" id="form-search">
         <div class="searchbox">
-          <input id="input-search" type="search" placeholder="${isYtm ? 'Поиск в YouTube Music...' : 'Поиск в YouTube...'}" value="${escapeHtml(ui.searchQuery)}" autocomplete="off">
+          <input id="input-search" type="search" placeholder="${SOURCE_PLACEHOLDER[source] || 'Поиск...'}" value="${escapeHtml(ui.searchQuery)}" autocomplete="off">
           <button class="search-action ${hasQuery ? 'visible' : ''}" id="btn-search-act" type="button" aria-label="${asCross ? 'Очистить' : 'Найти'}">
             <svg id="icon-search-act" viewBox="0 0 24 24">${searchIconSvg(asCross)}</svg>
           </button>
         </div>
-        <button type="button" class="source-toggle ${isYtm ? 'is-ytm' : ''}" data-action="toggle-source" title="Переключить YouTube Music / YouTube">
-          ${isYtm ? 'YTM' : 'YT'}
+        <button type="button" class="source-toggle" data-action="toggle-source" title="Где искать: YTM / YT / Локально">
+          ${SOURCE_LABEL[source] || 'YTM'}
         </button>
       </form>
-      <div class="subtabs">
-        <button type="button" class="subtab ${ui.searchTab === 'tracks' ? 'is-active' : ''}" data-action="search-tab" data-kind="tracks">Треки</button>
-        <button type="button" class="subtab ${ui.searchTab === 'albums' ? 'is-active' : ''}" data-action="search-tab" data-kind="albums">Альбомы</button>
-        <button type="button" class="subtab ${ui.searchTab === 'artists' ? 'is-active' : ''}" data-action="search-tab" data-kind="artists">Авторы</button>
-      </div>
+      ${subtabsHtml}
       ${bodyHtml}
     `;
   }
@@ -501,10 +590,10 @@
     const btn = $('btn-search-act');
     const icon = $('icon-search-act');
     if (!btn || !icon) return;
+    const source = Shard.Store.getState().settings.searchSource || 'ytm';
     const has = Boolean(ui.searchQuery.trim());
     btn.classList.toggle('visible', has);
-    const asCross = ui.searchMode && has;
-    icon.innerHTML = searchIconSvg(asCross);
+    icon.innerHTML = searchIconSvg((source === 'local' || ui.searchMode) && has);
   }
 
   function renderView() {
@@ -516,57 +605,98 @@
   }
 
   // --- СЕТЕВЫЕ ЗАПРОСЫ И СКАН ---
-  async function refreshLibrary() {
-    ui.loadingLibrary = true;
-    ui.libraryError = '';
-    if (!ui.searchOpen) renderView();
+  async function refreshLibrary(silent = false) {
+    if (!silent) {
+      ui.loadingLibrary = true;
+      ui.libraryError = '';
+      if (!ui.searchOpen) renderView();
+    }
     try {
       const data = await Shard.Bridge.scanShardFolder();
       Shard.Store.setLibrary(data.playlists, data.tracks);
     } catch (err) {
-      ui.libraryError = err && err.message ? err.message : 'Ошибка чтения папки music/shard';
+      if (!silent) ui.libraryError = err && err.message ? err.message : 'Ошибка чтения папки music/shard';
     } finally {
       ui.loadingLibrary = false;
-      renderView();
+      if (!isEditingInput()) renderView();
       renderDockMeta();
     }
   }
 
-  async function runSearch() {
+  async function runSearch(force = false) {
+    const st = Shard.Store.getState();
+    const source = st.settings.searchSource || 'ytm';
     const q = ui.searchQuery.trim();
-    if (!q) return;
+    if (!q) {
+      ui.searchResults = [];
+      ui.searchNextPage = null;
+      ui.searchError = '';
+      ui.searchLoading = false;
+      renderView();
+      return;
+    }
+
+    if (source === 'local') {
+      ui.searchMode = true;
+      ui.searchLoading = false;
+      renderView();
+      return;
+    }
+
+    const reqId = ++ui.searchReqId;
+    ui.searchMode = true;
+    ui.remoteView = null;
+    ui.searchError = '';
+
+    // Сначала проверяем кэш — мгновенное переключение без лишних запросов
+    if (!force) {
+      const cached = Shard.Net.getCachedSearch(q, ui.searchTab, source);
+      if (cached) {
+        ui.searchResults = cached.items;
+        ui.searchNextPage = cached.nextpage;
+        ui.searchLoading = false;
+        ui.searchLoadingMore = false;
+        renderView();
+        return;
+      }
+    }
+
     const btn = $('btn-search-act');
     if (btn) {
       btn.classList.add('spinning');
       setTimeout(() => btn.classList.remove('spinning'), 460);
     }
-    ui.searchMode = true;
-    ui.remoteView = null;
     ui.searchLoading = true;
     ui.searchLoadingMore = false;
-    ui.searchError = '';
     ui.searchNextPage = null;
     renderView();
+
     try {
-      const source = Shard.Store.getState().settings.searchSource || 'ytm';
-      const res = await Shard.Net.search(q, ui.searchTab, source);
+      const res = await Shard.Net.search(q, ui.searchTab, source, force);
+      if (reqId !== ui.searchReqId) return;
       ui.searchResults = res.items || [];
       ui.searchNextPage = res.nextpage || null;
     } catch (err) {
+      if (reqId !== ui.searchReqId) return;
       ui.searchResults = [];
       ui.searchError = err.message || 'Ошибка сети';
     } finally {
-      ui.searchLoading = false;
-      renderView();
+      if (reqId === ui.searchReqId) {
+        ui.searchLoading = false;
+        renderView();
+      }
     }
   }
 
   async function loadMoreSearch() {
     if (!ui.searchNextPage || ui.searchLoadingMore) return;
+    const reqId = ui.searchReqId;
+    const source = Shard.Store.getState().settings.searchSource || 'ytm';
     ui.searchLoadingMore = true;
     renderView();
     try {
-      const res = await Shard.Net.searchNextPage(ui.searchNextPage);
+      const res = await Shard.Net.searchNextPage(ui.searchQuery.trim(), ui.searchTab, source, ui.searchNextPage);
+      if (reqId !== ui.searchReqId) return;
       const seen = new Set(ui.searchResults.map((x) => x.remoteId || x.id));
       (res.items || []).forEach((it) => {
         const key = it.remoteId || it.id;
@@ -574,49 +704,63 @@
       });
       ui.searchNextPage = res.nextpage || null;
     } catch (err) {
-      ui.searchError = err.message || 'Не удалось подгрузить ещё';
+      if (reqId === ui.searchReqId) ui.searchError = err.message || 'Не удалось подгрузить ещё';
     } finally {
-      ui.searchLoadingMore = false;
-      renderView();
+      if (reqId === ui.searchReqId) {
+        ui.searchLoadingMore = false;
+        renderView();
+      }
     }
   }
 
   async function openRemoteAlbum(albMeta, fromArtist = null) {
+    const reqId = ++ui.searchReqId;
     ui.searchLoading = true;
     ui.searchError = '';
     ui.remoteView = null;
     renderView();
     try {
       const data = await Shard.Net.fetchAlbum(albMeta.id, albMeta.title, albMeta.artist);
+      if (reqId !== ui.searchReqId) return;
       ui.remoteView = { type: 'album', data, fromArtist };
     } catch (err) {
+      if (reqId !== ui.searchReqId) return;
       ui.remoteView = fromArtist;
       ui.searchError = err.message || 'Не удалось открыть альбом';
     } finally {
-      ui.searchLoading = false;
-      renderView();
+      if (reqId === ui.searchReqId) {
+        ui.searchLoading = false;
+        renderView();
+      }
     }
   }
 
   async function openRemoteArtist(artMeta) {
+    const reqId = ++ui.searchReqId;
     ui.searchLoading = true;
     ui.searchError = '';
     ui.remoteView = null;
     renderView();
     try {
       const data = await Shard.Net.fetchArtist(artMeta.id, artMeta.name);
+      if (reqId !== ui.searchReqId) return;
       ui.remoteView = { type: 'artist', data, selectMode: false, selectedIds: new Set() };
     } catch (err) {
+      if (reqId !== ui.searchReqId) return;
       ui.searchError = err.message || 'Не удалось открыть автора';
     } finally {
-      ui.searchLoading = false;
-      renderView();
+      if (reqId === ui.searchReqId) {
+        ui.searchLoading = false;
+        renderView();
+      }
     }
   }
 
   global.handleAndroidBack = () => {
     if (ui.searchOpen) {
       if (ui.remoteView) {
+        ui.searchReqId++;
+        ui.searchLoading = false;
         ui.remoteView = (ui.remoteView.type === 'album' && ui.remoteView.fromArtist)
           ? ui.remoteView.fromArtist : null;
         renderView();
@@ -636,9 +780,16 @@
     return false;
   };
 
+  global.onShardAppResume = (hadBgDownloads) => {
+    Shard.Net.syncFromNative();
+    renderDownloadBar();
+    renderDockMeta();
+    if (hadBgDownloads) refreshLibrary(true);
+  };
+
   // --- СОБЫТИЯ ---
   function bindEvents() {
-    dom.btnRefresh.addEventListener('click', refreshLibrary);
+    dom.btnRefresh.addEventListener('click', () => refreshLibrary(false));
     dom.btnSearch.addEventListener('click', () => {
       ui.searchOpen = !ui.searchOpen;
       renderView();
@@ -650,11 +801,27 @@
     dom.btnDlToggle.addEventListener('click', () => Shard.Net.togglePause());
     dom.btnDlCancel.addEventListener('click', () => Shard.Net.cancelDownloads());
 
+    dom.btnDockDl.addEventListener('click', () => {
+      const track = Shard.Store.getCurrentTrack();
+      if (track && track.isRemote && track.remoteId) {
+        Shard.Net.enqueueTracks([track]);
+        renderDockMeta();
+      }
+    });
+
     dom.view.addEventListener('input', (e) => {
       if (e.target.id === 'input-search') {
         ui.searchQuery = e.target.value;
-        if (ui.searchMode) ui.searchMode = false;
-        updateMainSearchBtn();
+        const source = Shard.Store.getState().settings.searchSource || 'ytm';
+        if (source === 'local') {
+          ui.searchMode = Boolean(ui.searchQuery.trim());
+          updateMainSearchBtn();
+          const body = $('local-search-body');
+          if (body) body.innerHTML = buildLocalSearchBodyHtml(Shard.Store.getState());
+        } else {
+          if (ui.searchMode) ui.searchMode = false;
+          updateMainSearchBtn();
+        }
       } else if (e.target.id === 'input-pl-search') {
         ui.plQuery = e.target.value;
         ui.plSearchMode = Boolean(ui.plQuery.trim());
@@ -682,8 +849,11 @@
       e.preventDefault();
       if (e.target.id === 'form-search') {
         const inp = $('input-search');
-        if (inp) ui.searchQuery = inp.value;
-        runSearch();
+        if (inp) {
+          ui.searchQuery = inp.value;
+          inp.blur();
+        }
+        runSearch(false);
       } else if (e.target.id === 'form-pl-search') {
         const inp = $('input-pl-search');
         if (inp) inp.blur();
@@ -694,19 +864,22 @@
       if (e.target.closest('#btn-search-act')) {
         const btn = $('btn-search-act');
         const inp = $('input-search');
-        if (ui.searchMode) {
+        const source = Shard.Store.getState().settings.searchSource || 'ytm';
+        if (source === 'local' || ui.searchMode) {
+          ui.searchReqId++;
           ui.searchMode = false;
           ui.searchQuery = '';
           ui.searchResults = [];
           ui.searchNextPage = null;
           ui.searchError = '';
+          ui.searchLoading = false;
           if (btn) btn.classList.add('instant');
           renderView();
           const freshInp = $('input-search');
           if (freshInp) freshInp.focus();
         } else {
-          if (inp) ui.searchQuery = inp.value;
-          runSearch();
+          if (inp) { ui.searchQuery = inp.value; inp.blur(); }
+          runSearch(false);
         }
         return;
       }
@@ -733,7 +906,7 @@
       const st = Shard.Store.getState();
 
       if (action === 'retry-scan') {
-        refreshLibrary();
+        refreshLibrary(false);
       } else if (action === 'play-all') {
         const id = Shard.Store.setQueue(st.trackOrder, Number(el.dataset.index) || 0);
         if (id) Shard.Audio.loadTrack(id, { autoplay: true });
@@ -745,7 +918,8 @@
         const shuffle = action === 'play-pl-shuffle';
         const id = Shard.Store.setQueue(pl.trackIds, shuffle ? -1 : 0, shuffle);
         if (id) Shard.Audio.loadTrack(id, { autoplay: true });
-      } else if (action === 'open-pl') {
+      } else if (action === 'open-pl' || action === 'open-pl-from-search') {
+        ui.searchOpen = false;
         ui.openPlaylist = decodeURIComponent(el.dataset.pl);
         ui.plQuery = '';
         ui.plSearchMode = false;
@@ -767,18 +941,55 @@
         const ids = getSortedPlaylistIds(pl, st);
         const id = Shard.Store.setQueue(ids, Number(el.dataset.index) || 0);
         if (id) Shard.Audio.loadTrack(id, { autoplay: true });
+      } else if (action === 'play-local-search') {
+        const { trackIds } = getLocalSearchMatches(st);
+        const id = Shard.Store.setQueue(trackIds, Number(el.dataset.index) || 0);
+        if (id) Shard.Audio.loadTrack(id, { autoplay: true });
+      } else if (action === 'play-remote-search') {
+        const tracksOnly = ui.searchResults.filter((x) => x.kind === 'track');
+        const target = ui.searchResults[Number(el.dataset.idx)];
+        const startIdx = Math.max(0, tracksOnly.indexOf(target));
+        const id = Shard.Store.setRemoteQueue(tracksOnly, startIdx);
+        if (id) Shard.Audio.loadTrack(id, { autoplay: true });
+      } else if (action === 'play-remote-album') {
+        const tracks = ui.remoteView?.data?.tracks || [];
+        const id = Shard.Store.setRemoteQueue(tracks, Number(el.dataset.idx) || 0);
+        if (id) Shard.Audio.loadTrack(id, { autoplay: true });
+      } else if (action === 'play-remote-artist') {
+        const tracks = ui.remoteView?.data?.tracks || [];
+        const id = Shard.Store.setRemoteQueue(tracks, Number(el.dataset.idx) || 0);
+        if (id) Shard.Audio.loadTrack(id, { autoplay: true });
       } else if (action === 'toggle-source') {
-        const next = st.settings.searchSource === 'yt' ? 'ytm' : 'yt';
+        const cur = st.settings.searchSource || 'ytm';
+        const next = SOURCE_ORDER[(SOURCE_ORDER.indexOf(cur) + 1) % SOURCE_ORDER.length];
+        ui.searchReqId++;
+        ui.searchLoading = false;
+        ui.searchError = '';
         Shard.Store.setSetting('searchSource', next);
-        if (ui.searchQuery.trim() && ui.searchMode) runSearch();
-        else renderView();
+        if (ui.searchQuery.trim()) {
+          runSearch(false);
+        } else {
+          ui.searchResults = [];
+          ui.searchNextPage = null;
+          renderView();
+        }
       } else if (action === 'search-tab') {
-        ui.searchTab = el.dataset.kind;
-        if (ui.searchQuery.trim()) runSearch();
-        else renderView();
+        const nextTab = el.dataset.kind;
+        if (nextTab === ui.searchTab) return;
+        ui.searchTab = nextTab;
+        ui.searchReqId++;
+        ui.searchLoading = false;
+        ui.searchError = '';
+        if (ui.searchQuery.trim()) runSearch(false);
+        else {
+          ui.searchResults = [];
+          ui.searchNextPage = null;
+          renderView();
+        }
       } else if (action === 'search-more') {
         loadMoreSearch();
       } else if (action === 'dl-search-track') {
+        e.stopPropagation();
         const item = ui.searchResults[Number(el.dataset.idx)];
         if (item) { Shard.Net.enqueueTracks([item]); renderView(); }
       } else if (action === 'open-remote-album') {
@@ -787,6 +998,7 @@
         const list = fromArtist ? fromArtist.data.albums : ui.searchResults;
         if (list[idx]) openRemoteAlbum(list[idx], fromArtist);
       } else if (action === 'dl-remote-album-quick') {
+        e.stopPropagation();
         const idx = Number(el.dataset.idx);
         const list = el.dataset.source === 'artist' ? ui.remoteView.data.albums : ui.searchResults;
         const alb = list[idx];
@@ -800,14 +1012,18 @@
         const item = ui.searchResults[Number(el.dataset.idx)];
         if (item) openRemoteArtist(item);
       } else if (action === 'remote-back') {
+        ui.searchReqId++;
+        ui.searchLoading = false;
         ui.remoteView = (ui.remoteView?.type === 'album' && ui.remoteView.fromArtist) ? ui.remoteView.fromArtist : null;
         renderView();
       } else if (action === 'dl-current-album') {
         if (ui.remoteView?.type === 'album') { Shard.Net.enqueueTracks(ui.remoteView.data.tracks); renderView(); }
       } else if (action === 'dl-album-track') {
+        e.stopPropagation();
         const t = ui.remoteView?.data?.tracks?.[Number(el.dataset.idx)];
         if (t) { Shard.Net.enqueueTracks([t]); renderView(); }
       } else if (action === 'dl-artist-track') {
+        e.stopPropagation();
         const t = ui.remoteView?.data?.tracks?.[Number(el.dataset.idx)];
         if (t) { Shard.Net.enqueueTracks([t]); renderView(); }
       } else if (action === 'artist-toggle-select') {
@@ -866,6 +1082,7 @@
 
     Shard.Net.subscribe((snap) => {
       renderDownloadBar();
+      renderDockMeta();
       const sig = `${snap.done}:${snap.failed}:${snap.pending}`;
       if (sig !== ui.lastDlRenderSig) {
         ui.lastDlRenderSig = sig;
@@ -884,6 +1101,8 @@
         renderDockTime(payload);
       } else if (type === 'error' && payload?.message) {
         dom.dockArtist.textContent = payload.message;
+        renderDockMeta();
+        dom.dockArtist.textContent = payload.message;
       }
     });
   }
@@ -892,9 +1111,11 @@
     cacheDom();
     bindEvents();
     Shard.Audio.init();
+    Shard.Net.init();
     renderDockMeta();
+    renderDownloadBar();
     renderDockTime(Shard.Audio.getSnapshot());
-    refreshLibrary();
+    refreshLibrary(false);
   }
 
   document.addEventListener('DOMContentLoaded', boot);
