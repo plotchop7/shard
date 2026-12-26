@@ -224,7 +224,7 @@ input[type="search"]::-webkit-search-decoration {
   transform: scale(.88);
 }
 
-/* Строка поиска (логика из Pochti.html) */
+/* Строка поиска */
 .search-row {
   display: flex;
   align-items: center;
@@ -314,10 +314,11 @@ input[type="search"]::-webkit-search-decoration {
   to { transform: rotate(180deg) scale(.92); }
 }
 
-/* Переключатель YTM / YT */
+/* Переключатель источника поиска (YTM / YT / ЛОК) — всегда тёмный */
 .source-toggle {
   appearance: none;
   height: 42px;
+  min-width: 56px;
   padding: 0 12px;
   border-radius: 12px;
   border: 1px solid var(--border);
@@ -328,16 +329,11 @@ input[type="search"]::-webkit-search-decoration {
   font-weight: 700;
   cursor: pointer;
   flex: 0 0 auto;
-  transition: background .2s, color .2s, transform .2s var(--ease);
-}
-
-.source-toggle.is-ytm {
-  background: var(--accent);
-  color: var(--accent-ink);
-  border-color: var(--accent);
+  transition: background .18s, border-color .18s, transform .2s var(--ease);
 }
 
 .source-toggle:active {
+  background: var(--surface-hi);
   transform: scale(.94);
 }
 
@@ -412,7 +408,7 @@ input[type="search"]::-webkit-search-decoration {
   outline: none;
 }
 
-/* Список треков — чистая кликабельная площадка без подчёркиваний */
+/* Список треков */
 .list {
   display: flex;
   flex-direction: column;
@@ -583,8 +579,20 @@ input[type="search"]::-webkit-search-decoration {
   background: var(--bg);
 }
 
-.dock-meta {
+.dock-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
+}
+
+.dock-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dock-dl-btn {
+  flex: 0 0 auto;
 }
 
 .dock-title {
