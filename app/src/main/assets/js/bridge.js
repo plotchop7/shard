@@ -20,9 +20,7 @@
   function decodeBase64Utf8(b64) {
     const binary = atob(String(b64 || ''));
     const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     if (typeof TextDecoder !== 'undefined') {
       return new TextDecoder('utf-8').decode(bytes);
     }
@@ -40,40 +38,13 @@
       .trim();
     if (!base) base = 'Без названия';
     const sepMatch = base.match(/^(.+?)\s[-–—]\s(.+)$/);
-    if (sepMatch) {
-      return { artist: sepMatch[1].trim(), title: sepMatch[2].trim() };
-    }
+    if (sepMatch) return { artist: sepMatch[1].trim(), title: sepMatch[2].trim() };
     return { artist: 'Неизвестный исполнитель', title: base };
   }
 
-  function makeAbortController(timeoutMs, label, externalSignal) {
-    if (typeof AbortController === 'undefined') return { ctrl: null, cleanup: () => {} };
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => {
-      try { ctrl.abort(new Error(label || 'Таймаут сети')); } catch (_) { ctrl.abort(); }
-    }, timeoutMs);
-    let onExtAbort = null;
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        try { ctrl.abort(new Error('Отменено')); } catch (_) { ctrl.abort(); }
-      } else {
-        onExtAbort = () => {
-          try { ctrl.abort(new Error('Отменено')); } catch (_) { ctrl.abort(); }
-        };
-        externalSignal.addEventListener('abort', onExtAbort, { once: true });
-      }
-    }
-    return {
-      ctrl,
-      cleanup() {
-        clearTimeout(timer);
-        if (externalSignal && onExtAbort) externalSignal.removeEventListener('abort', onExtAbort);
-      }
-    };
-  }
-
-  async function fetchLocalJson(path, timeoutMs = 25000, externalSignal = null) {
-    const { ctrl, cleanup } = makeAbortController(timeoutMs, 'Таймаут запроса', externalSignal);
+  async function fetchLocalJson(path, timeoutMs = 28000) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
     try {
       const res = await fetch(`${global.location.origin}${path}`, {
         signal: ctrl ? ctrl.signal : undefined
@@ -84,42 +55,34 @@
       }
       return data;
     } catch (err) {
-      if (err && err.name === 'AbortError') {
-        throw new Error(externalSignal && externalSignal.aborted ? 'Отменено' : 'Таймаут сети');
-      }
+      if (err && err.name === 'AbortError') throw new Error('Таймаут сети');
       throw err;
     } finally {
-      cleanup();
+      if (timer) clearTimeout(timer);
     }
   }
 
   const Bridge = {
     env,
     isLocalAndroidHost,
+    decodeBase64Utf8,
     parseFileName,
-
-    cancelNativeDownload() {
-      if (global.ShardNative && typeof global.ShardNative.cancelDownload === 'function') {
-        try { global.ShardNative.cancelDownload(); } catch (_) {}
-      }
-    },
 
     async nativeYtSearch(query, kind, source = 'ytm') {
       if (!isLocalAndroidHost()) return { items: [], nextToken: null };
       return fetchLocalJson(
-        `/ytsearch?q=${encodeURIComponent(query)}&kind=${encodeURIComponent(kind)}&source=${encodeURIComponent(source)}`,
-        25000
+        `/ytsearch?q=${encodeURIComponent(query)}&kind=${encodeURIComponent(kind)}&source=${encodeURIComponent(source)}`
       );
     },
 
     async nativeYtSearchMore(token) {
       if (!isLocalAndroidHost()) return { items: [], nextToken: null };
-      return fetchLocalJson(`/ytsearchmore?token=${encodeURIComponent(token)}`, 25000);
+      return fetchLocalJson(`/ytsearchmore?token=${encodeURIComponent(token)}`);
     },
 
     async nativeYtAlbum(id) {
       if (!isLocalAndroidHost()) return null;
-      return fetchLocalJson(`/ytalbum?id=${encodeURIComponent(id)}`, 30000);
+      return fetchLocalJson(`/ytalbum?id=${encodeURIComponent(id)}`, 35000);
     },
 
     async nativeYtArtist(id, name = '') {
@@ -127,14 +90,29 @@
       return fetchLocalJson(`/ytartist?id=${encodeURIComponent(id)}&name=${encodeURIComponent(name)}`, 35000);
     },
 
-    async nativeYtDownload(item, externalSignal = null) {
-      if (!isLocalAndroidHost()) throw new Error('Скачивание работает в APK');
-      const qs = new URLSearchParams({
-        id: item.remoteId,
-        title: item.title || '',
-        artist: item.artist || ''
-      });
-      return fetchLocalJson(`/ytdownload?${qs.toString()}`, 180000, externalSignal);
+    enqueueNativeDownloads(items) {
+      if (global.ShardNative && typeof global.ShardNative.enqueueDownloads === 'function') {
+        global.ShardNative.enqueueDownloads(JSON.stringify(items || []));
+      }
+    },
+
+    toggleNativeDownloadPause() {
+      if (global.ShardNative && typeof global.ShardNative.toggleDownloadPause === 'function') {
+        global.ShardNative.toggleDownloadPause();
+      }
+    },
+
+    cancelNativeDownloads() {
+      if (global.ShardNative && typeof global.ShardNative.cancelDownloads === 'function') {
+        global.ShardNative.cancelDownloads();
+      }
+    },
+
+    getNativeDownloadState() {
+      if (global.ShardNative && typeof global.ShardNative.getDownloadState === 'function') {
+        try { return JSON.parse(global.ShardNative.getDownloadState()); } catch (_) {}
+      }
+      return null;
     },
 
     async scanShardFolder() {
@@ -142,8 +120,7 @@
         return { playlists: [], tracks: [] };
       }
       const hasPerm = typeof global.ShardNative.hasPermission === 'function'
-        ? Boolean(global.ShardNative.hasPermission())
-        : true;
+        ? Boolean(global.ShardNative.hasPermission()) : true;
 
       if (!hasPerm && typeof global.ShardNative.requestPermission === 'function') {
         const granted = await new Promise((resolve) => {
@@ -154,9 +131,7 @@
           };
           global.ShardNative.requestPermission();
         });
-        if (!granted) {
-          throw new Error('Нужно разрешение на доступ к аудиофайлам');
-        }
+        if (!granted) throw new Error('Нужно разрешение на доступ к аудиофайлам');
       }
 
       const raw = await new Promise((resolve, reject) => {
@@ -165,11 +140,7 @@
         global.onShardLibraryScanned = (b64) => {
           clearTimeout(timer);
           global.onShardLibraryScanned = prev;
-          try {
-            resolve(JSON.parse(decodeBase64Utf8(b64)));
-          } catch (e) {
-            reject(e);
-          }
+          try { resolve(JSON.parse(decodeBase64Utf8(b64))); } catch (e) { reject(e); }
         };
         global.ShardNative.scanLibrary();
       });
@@ -182,6 +153,8 @@
           id: `m_${it.mediaId}`,
           mediaId: Number(it.mediaId) || -1,
           filePath: '',
+          remoteId: null,
+          isRemote: false,
           title,
           artist,
           playlist: String(it.playlist || ''),
@@ -201,6 +174,7 @@
       global.ShardNative.playTrack(
         Number(track.mediaId) || -1,
         String(track.filePath || ''),
+        String(track.isRemote ? (track.remoteId || '') : ''),
         String(track.title || ''),
         String(track.artist || ''),
         Math.max(0, Math.round(startMs || 0)),
@@ -224,12 +198,6 @@
     setNativeShuffle(shuffle) {
       if (global.ShardNative && typeof global.ShardNative.setShuffle === 'function') {
         global.ShardNative.setShuffle(Boolean(shuffle));
-      }
-    },
-
-    stopNative() {
-      if (global.ShardNative && typeof global.ShardNative.stopPlayback === 'function') {
-        global.ShardNative.stopPlayback();
       }
     }
   };
