@@ -27,6 +27,12 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.provider.MediaStore;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 public class ShardPlaybackService extends Service {
     public static final String CHANNEL_ID = "shard_playback_channel";
     public static final int NOTIF_ID = 701;
@@ -43,7 +49,7 @@ public class ShardPlaybackService extends Service {
     public static final String ACTION_STOP = "com.shard.app.STOP";
 
     public interface Callback {
-        void onStateChanged(boolean playing, double posSec, double durSec);
+        void onStateChanged(boolean playing, double posSec, double durSec, boolean loading);
         void onTrackEnded();
         void onNextRequested();
         void onPrevRequested();
@@ -52,17 +58,13 @@ public class ShardPlaybackService extends Service {
     }
 
     private static volatile Callback callback;
-    private static volatile ShardPlaybackService instance;
 
     public static void setCallback(Callback cb) {
         callback = cb;
     }
 
-    public static ShardPlaybackService getInstance() {
-        return instance;
-    }
-
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService resolveExecutor = Executors.newSingleThreadExecutor();
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private boolean hasAudioFocus = false;
@@ -71,9 +73,10 @@ public class ShardPlaybackService extends Service {
     private MediaSession mediaSession;
     private MediaPlayer player;
     private boolean prepared = false;
+    private boolean loadingStream = false;
     private boolean pendingPlay = false;
     private int pendingSeekMs = 0;
-    private int loadToken = 0;
+    private volatile int loadToken = 0;
 
     private String currentTitle = "shard";
     private String currentArtist = "";
@@ -114,7 +117,6 @@ public class ShardPlaybackService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        instance = this;
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         createChannel();
 
@@ -176,12 +178,13 @@ public class ShardPlaybackService extends Service {
             case ACTION_PLAY_TRACK: {
                 long mediaId = intent.getLongExtra("mediaId", -1L);
                 String filePath = intent.getStringExtra("filePath");
+                String remoteId = intent.getStringExtra("remoteId");
                 String title = intent.getStringExtra("title");
                 String artist = intent.getStringExtra("artist");
                 int startMs = intent.getIntExtra("startMs", 0);
                 boolean autoplay = intent.getBooleanExtra("autoplay", true);
                 shuffleOn = intent.getBooleanExtra("shuffle", shuffleOn);
-                loadAndPlay(mediaId, filePath, title, artist, startMs, autoplay);
+                loadAndPlay(mediaId, filePath, remoteId, title, artist, startMs, autoplay);
                 break;
             }
             case ACTION_TOGGLE:
@@ -228,62 +231,72 @@ public class ShardPlaybackService extends Service {
         if (cb != null) cb.onShuffleToggled(shuffleOn);
     }
 
-    private void loadAndPlay(long mediaId, String filePath, String title, String artist, int startMs, boolean autoplay) {
+    private void loadAndPlay(
+            long mediaId, String filePath, String remoteId, String title, String artist, int startMs, boolean autoplay
+    ) {
         releasePlayer();
         currentTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "Без названия";
         currentArtist = artist != null ? artist.trim() : "";
+        currentDurationMs = 0;
         pendingPlay = autoplay;
         pendingSeekMs = Math.max(0, startMs);
         final int token = ++loadToken;
 
+        // Локальный файл
+        if (mediaId > 0 || (filePath != null && !filePath.isEmpty())) {
+            loadingStream = false;
+            prepareLocal(mediaId, filePath, token, autoplay);
+            return;
+        }
+
+        // Нескачанный трек — резолвим аудиопоток на фоновом потоке
+        if (remoteId != null && !remoteId.isEmpty()) {
+            loadingStream = true;
+            updateMetadata();
+            updateSessionAndNotification(autoplay);
+            notifyState(false);
+
+            resolveExecutor.execute(() -> {
+                if (token != loadToken) return;
+                try {
+                    ShardYtEngine.ResolvedStreamInfo info = ShardYtEngine.getInstance().resolveAudioInfo(remoteId, false);
+                    if (token != loadToken) return;
+                    handler.post(() -> {
+                        if (token != loadToken) return;
+                        if (info.durationSec > 0) currentDurationMs = info.durationSec * 1000L;
+                        prepareRemoteCandidate(info.candidates, 0, remoteId, token, autoplay);
+                    });
+                } catch (Exception e) {
+                    if (token != loadToken) return;
+                    final String msg = ShardYtEngine.safeMsg(e);
+                    handler.post(() -> {
+                        if (token != loadToken) return;
+                        loadingStream = false;
+                        updateSessionAndNotification(false);
+                        Callback cb = callback;
+                        if (cb != null) cb.onError("Поток: " + msg);
+                    });
+                }
+            });
+            return;
+        }
+
+        Callback cb = callback;
+        if (cb != null) cb.onError("Пустой источник трека");
+    }
+
+    private void prepareLocal(long mediaId, String filePath, int token, boolean autoplay) {
         MediaPlayer mp = new MediaPlayer();
         player = mp;
         try {
-            mp.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build());
+            mp.setAudioAttributes(buildAudioAttrs());
             if (mediaId > 0) {
                 Uri uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId);
                 mp.setDataSource(getApplicationContext(), uri);
-            } else if (filePath != null && !filePath.isEmpty()) {
-                mp.setDataSource(filePath);
             } else {
-                throw new IllegalArgumentException("Пустой источник трека");
+                mp.setDataSource(filePath);
             }
-
-            mp.setOnPreparedListener(p -> {
-                if (token != loadToken || p != player) return;
-                prepared = true;
-                currentDurationMs = Math.max(0, p.getDuration());
-                if (pendingSeekMs > 0 && currentDurationMs > 500) {
-                    p.seekTo((int) Math.min(pendingSeekMs, currentDurationMs - 300));
-                }
-                updateMetadata();
-                if (pendingPlay) {
-                    playInternal();
-                } else {
-                    updateSessionAndNotification(false);
-                    notifyState(false);
-                }
-            });
-
-            mp.setOnCompletionListener(p -> {
-                if (token != loadToken || p != player) return;
-                handler.removeCallbacks(progressTicker);
-                Callback cb = callback;
-                if (cb != null) cb.onTrackEnded();
-            });
-
-            mp.setOnErrorListener((p, what, extra) -> {
-                if (token != loadToken) return true;
-                releasePlayer();
-                updateSessionAndNotification(false);
-                Callback cb = callback;
-                if (cb != null) cb.onError("Не удалось воспроизвести файл");
-                return true;
-            });
-
+            attachPlayerListeners(mp, token, null, 0, null, autoplay);
             mp.prepareAsync();
             updateMetadata();
             updateSessionAndNotification(autoplay);
@@ -292,6 +305,97 @@ public class ShardPlaybackService extends Service {
             Callback cb = callback;
             if (cb != null) cb.onError("Файл недоступен");
         }
+    }
+
+    private void prepareRemoteCandidate(
+            List<ShardYtEngine.StreamCandidate> candidates,
+            int idx,
+            String remoteId,
+            int token,
+            boolean autoplay
+    ) {
+        if (token != loadToken) return;
+        if (candidates == null || idx >= candidates.size()) {
+            loadingStream = false;
+            ShardYtEngine.getInstance().evictStreamCache(remoteId);
+            releasePlayer();
+            updateSessionAndNotification(false);
+            Callback cb = callback;
+            if (cb != null) cb.onError("Не удалось запустить поток");
+            return;
+        }
+
+        releasePlayer();
+        loadingStream = true;
+        MediaPlayer mp = new MediaPlayer();
+        player = mp;
+        try {
+            mp.setAudioAttributes(buildAudioAttrs());
+            Map<String, String> headers = new HashMap<>();
+            headers.put("User-Agent", ShardYtEngine.USER_AGENT);
+            mp.setDataSource(getApplicationContext(), Uri.parse(candidates.get(idx).url), headers);
+            attachPlayerListeners(mp, token, candidates, idx, remoteId, autoplay);
+            mp.prepareAsync();
+        } catch (Exception e) {
+            releasePlayer();
+            prepareRemoteCandidate(candidates, idx + 1, remoteId, token, autoplay);
+        }
+    }
+
+    private void attachPlayerListeners(
+            MediaPlayer mp,
+            int token,
+            List<ShardYtEngine.StreamCandidate> remoteCandidates,
+            int remoteIdx,
+            String remoteId,
+            boolean autoplay
+    ) {
+        mp.setOnPreparedListener(p -> {
+            if (token != loadToken || p != player) return;
+            prepared = true;
+            loadingStream = false;
+            int dur = p.getDuration();
+            if (dur > 0) currentDurationMs = dur;
+            if (pendingSeekMs > 0 && currentDurationMs > 500) {
+                p.seekTo((int) Math.min(pendingSeekMs, currentDurationMs - 300));
+            }
+            updateMetadata();
+            if (pendingPlay) {
+                playInternal();
+            } else {
+                updateSessionAndNotification(false);
+                notifyState(false);
+            }
+        });
+
+        mp.setOnCompletionListener(p -> {
+            if (token != loadToken || p != player) return;
+            handler.removeCallbacks(progressTicker);
+            Callback cb = callback;
+            if (cb != null) cb.onTrackEnded();
+        });
+
+        mp.setOnErrorListener((p, what, extra) -> {
+            if (token != loadToken) return true;
+            if (remoteCandidates != null && remoteIdx + 1 < remoteCandidates.size()) {
+                prepareRemoteCandidate(remoteCandidates, remoteIdx + 1, remoteId, token, autoplay);
+                return true;
+            }
+            loadingStream = false;
+            if (remoteId != null) ShardYtEngine.getInstance().evictStreamCache(remoteId);
+            releasePlayer();
+            updateSessionAndNotification(false);
+            Callback cb = callback;
+            if (cb != null) cb.onError(remoteId != null ? "Ошибка аудиопотока" : "Не удалось воспроизвести файл");
+            return true;
+        });
+    }
+
+    private AudioAttributes buildAudioAttrs() {
+        return new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
     }
 
     private void playInternal() {
@@ -339,6 +443,7 @@ public class ShardPlaybackService extends Service {
 
     private void stopInternal() {
         loadToken++;
+        loadingStream = false;
         handler.removeCallbacks(progressTicker);
         releasePlayer();
         abandonAudioFocus();
@@ -370,18 +475,19 @@ public class ShardPlaybackService extends Service {
         if (player != null && prepared) {
             try {
                 pos = player.getCurrentPosition() / 1000.0;
-                dur = player.getDuration() / 1000.0;
+                int d = player.getDuration();
+                if (d > 0) dur = d / 1000.0;
             } catch (Exception ignored) {
             }
         }
-        cb.onStateChanged(playing, pos, dur);
+        cb.onStateChanged(playing, pos, dur, loadingStream);
     }
 
     private void updateMetadata() {
         if (mediaSession == null) return;
         MediaMetadata meta = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, loadingStream ? "Загрузка потока..." : currentArtist)
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, currentDurationMs)
                 .build();
         mediaSession.setMetadata(meta);
@@ -406,29 +512,38 @@ public class ShardPlaybackService extends Service {
         int shuffleIcon = shuffleOn ? R.drawable.ic_notif_shuffle : R.drawable.ic_notif_order;
         String shuffleLabel = shuffleOn ? "Вперемешку" : "По очереди";
 
+        int pbState = loadingStream
+                ? PlaybackState.STATE_BUFFERING
+                : (playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED);
+
         PlaybackState state = new PlaybackState.Builder()
                 .setActions(actions)
-                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                        pos, playing ? 1.0f : 0.0f)
+                .setState(pbState, pos, playing ? 1.0f : 0.0f)
                 .addCustomAction(new PlaybackState.CustomAction.Builder(
                         ACTION_TOGGLE_SHUFFLE, shuffleLabel, shuffleIcon).build())
                 .build();
         mediaSession.setPlaybackState(state);
 
-        Notification notif = buildNotification(playing, shuffleIcon, shuffleLabel);
-        if (playing) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-            } else {
-                startForeground(NOTIF_ID, notif);
+        Notification notif = buildNotification(playing || loadingStream, shuffleIcon, shuffleLabel);
+        if (playing || loadingStream) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                    startForeground(NOTIF_ID, notif);
+                }
+            } catch (Throwable ignored) {
             }
         } else {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.notify(NOTIF_ID, notif);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                stopForeground(STOP_FOREGROUND_DETACH);
-            } else {
-                stopForeground(false);
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_DETACH);
+                } else {
+                    stopForeground(false);
+                }
+            } catch (Throwable ignored) {
             }
         }
     }
@@ -465,7 +580,7 @@ public class ShardPlaybackService extends Service {
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentTitle(currentTitle)
-                .setContentText(currentArtist)
+                .setContentText(loadingStream ? "Загрузка потока..." : currentArtist)
                 .setContentIntent(contentPi)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOnlyAlertOnce(true)
@@ -491,12 +606,8 @@ public class ShardPlaybackService extends Service {
     private boolean requestAudioFocus() {
         if (hasAudioFocus) return true;
         if (audioManager == null) return false;
-        AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build();
         focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
+                .setAudioAttributes(buildAudioAttrs())
                 .setAcceptsDelayedFocusGain(false)
                 .setOnAudioFocusChangeListener(focusListener)
                 .build();
@@ -512,7 +623,7 @@ public class ShardPlaybackService extends Service {
 
     @Override
     public void onDestroy() {
-        instance = null;
+        loadToken++;
         handler.removeCallbacks(progressTicker);
         if (noisyRegistered) {
             try {
@@ -523,6 +634,7 @@ public class ShardPlaybackService extends Service {
         }
         releasePlayer();
         abandonAudioFocus();
+        resolveExecutor.shutdownNow();
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();
