@@ -1,14 +1,10 @@
 (function (global) {
   'use strict';
   const Shard = (global.Shard = global.Shard || {});
-  const PREFS_KEY = 'shard_prefs_v3';
+  const PREFS_KEY = 'shard_prefs_v4';
 
   function loadPrefs() {
-    try {
-      return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') || {};
-    } catch (_) {
-      return {};
-    }
+    try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') || {}; } catch (_) { return {}; }
   }
 
   function savePrefs() {
@@ -33,14 +29,17 @@
   }
 
   const saved = loadPrefs();
+  const validSources = ['ytm', 'yt', 'local'];
   const state = {
     settings: {
-      searchSource: saved.searchSource === 'yt' ? 'yt' : 'ytm',
+      searchSource: validSources.includes(saved.searchSource) ? saved.searchSource : 'ytm',
       playlistSort: saved.playlistSort || 'added_desc'
     },
     tracks: {},
+    remoteTracks: {},
+    remoteToLocal: {},
     trackOrder: [],
-    playlists: [], // [{ name, trackIds }]
+    playlists: [],
     savedRemoteIds: new Set(),
     playback: {
       queue: [],
@@ -73,8 +72,9 @@
       savePrefs();
       emit('settings');
     },
-    markRemoteSaved(remoteId) {
-      if (remoteId) state.savedRemoteIds.add(remoteId);
+    getTrack(id) {
+      if (!id) return null;
+      return state.tracks[id] || state.remoteTracks[id] || null;
     },
     hasRemoteTrack(remoteId) {
       return Boolean(remoteId && state.savedRemoteIds.has(remoteId));
@@ -104,11 +104,11 @@
         .map(([name, trackIds]) => ({ name, trackIds }))
         .sort((a, b) => a.name.localeCompare(b.name, 'ru'));
 
-      // Чистим очередь от пропавших файлов
       const pb = state.playback;
-      pb.queue = pb.queue.filter((id) => Boolean(nextTracks[id]));
-      pb.originalQueue = pb.originalQueue.filter((id) => Boolean(nextTracks[id]));
-      if (pb.currentTrackId && !nextTracks[pb.currentTrackId]) {
+      const keep = (id) => Boolean(nextTracks[id] || state.remoteTracks[id]);
+      pb.queue = pb.queue.filter(keep);
+      pb.originalQueue = pb.originalQueue.filter(keep);
+      if (pb.currentTrackId && !keep(pb.currentTrackId)) {
         pb.currentTrackId = null;
         pb.currentIndex = -1;
         pb.position = 0;
@@ -120,18 +120,22 @@
     },
     addDownloadedTrack(t) {
       if (!t || !t.id) return;
-      state.tracks[t.id] = t;
-      if (!state.trackOrder.includes(t.id)) {
-        state.trackOrder.unshift(t.id);
+      const clean = { ...t, isRemote: false };
+      state.tracks[clean.id] = clean;
+      if (!state.trackOrder.includes(clean.id)) {
+        state.trackOrder.unshift(clean.id);
       }
-      if (t.remoteId) state.savedRemoteIds.add(t.remoteId);
+      if (clean.remoteId) {
+        state.savedRemoteIds.add(clean.remoteId);
+        state.remoteToLocal[clean.remoteId] = clean.id;
+      }
       emit('library');
     },
     getPlaylist(name) {
       return state.playlists.find((p) => p.name === name) || null;
     },
     setQueue(trackIds, startIndex = 0, forceShuffle = null) {
-      const valid = (trackIds || []).filter((id) => Boolean(state.tracks[id]));
+      const valid = (trackIds || []).filter((id) => Boolean(this.getTrack(id)));
       const pb = state.playback;
       if (typeof forceShuffle === 'boolean' && pb.shuffle !== forceShuffle) {
         pb.shuffle = forceShuffle;
@@ -169,6 +173,30 @@
       emit('queue');
       return pb.currentTrackId;
     },
+    setRemoteQueue(remoteItems, startIndex = 0) {
+      const ids = [];
+      (remoteItems || []).forEach((it) => {
+        if (!it || !it.remoteId) return;
+        const localId = state.remoteToLocal[it.remoteId];
+        if (localId && state.tracks[localId]) {
+          ids.push(localId);
+          return;
+        }
+        const rid = `yt_${it.remoteId}`;
+        state.remoteTracks[rid] = {
+          id: rid,
+          remoteId: it.remoteId,
+          mediaId: -1,
+          filePath: '',
+          isRemote: true,
+          title: it.title || 'Без названия',
+          artist: it.artist || 'Неизвестный исполнитель',
+          duration: Number(it.duration) || 0
+        };
+        ids.push(rid);
+      });
+      return this.setQueue(ids, startIndex);
+    },
     setCurrentIndex(index) {
       const pb = state.playback;
       if (index < 0 || index >= pb.queue.length) return null;
@@ -179,9 +207,7 @@
       return pb.currentTrackId;
     },
     setPosition(sec) {
-      if (Number.isFinite(sec) && sec >= 0) {
-        state.playback.position = sec;
-      }
+      if (Number.isFinite(sec) && sec >= 0) state.playback.position = sec;
     },
     setShuffle(enabled, fromNative = false) {
       const pb = state.playback;
@@ -218,8 +244,7 @@
       return pb.currentIndex > 0 ? pb.currentIndex - 1 : pb.queue.length - 1;
     },
     getCurrentTrack() {
-      const id = state.playback.currentTrackId;
-      return id ? state.tracks[id] || null : null;
+      return this.getTrack(state.playback.currentTrackId);
     }
   };
 
