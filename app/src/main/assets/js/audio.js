@@ -5,6 +5,7 @@
 
   const snap = {
     isPlaying: false,
+    isLoading: false,
     currentTime: 0,
     duration: 0,
     trackId: null
@@ -18,28 +19,26 @@
 
   const AudioEngine = {
     init() {
-      global.onShardNativeState = (playing, posSec, durSec) => {
+      global.onShardNativeState = (playing, posSec, durSec, loading) => {
         snap.isPlaying = Boolean(playing);
+        snap.isLoading = Boolean(loading);
         snap.currentTime = Number.isFinite(posSec) ? posSec : 0;
         if (Number.isFinite(durSec) && durSec > 0) snap.duration = durSec;
         Shard.Store.setPosition(snap.currentTime);
         emit('state', { ...snap });
       };
-      global.onShardNativeEnded = () => {
-        this.next();
-      };
-      global.onShardNativeNext = () => {
-        this.next();
-      };
-      global.onShardNativePrev = () => {
-        this.prev();
-      };
+      global.onShardNativeEnded = () => this.next();
+      global.onShardNativeNext = () => this.next();
+      global.onShardNativePrev = () => this.prev();
       global.onShardNativeShuffle = (enabled) => {
         Shard.Store.setShuffle(Boolean(enabled), true);
       };
-      global.onShardNativeError = (msg) => {
+      global.onShardNativeErrorB64 = (b64) => {
         snap.isPlaying = false;
-        emit('error', { message: msg || 'Ошибка воспроизведения' });
+        snap.isLoading = false;
+        let msg = 'Ошибка воспроизведения';
+        try { msg = Shard.Bridge.decodeBase64Utf8(b64); } catch (_) {}
+        emit('error', { message: msg });
       };
     },
 
@@ -55,13 +54,14 @@
     loadTrack(trackId, opts = {}) {
       const { autoplay = true, startTime = 0 } = opts;
       const st = Shard.Store.getState();
-      const track = st.tracks[trackId];
+      const track = Shard.Store.getTrack(trackId);
       if (!track) return;
 
       snap.trackId = track.id;
       snap.currentTime = startTime || 0;
       snap.duration = track.duration || 0;
-      snap.isPlaying = Boolean(autoplay);
+      snap.isPlaying = Boolean(autoplay) && !track.isRemote;
+      snap.isLoading = Boolean(track.isRemote);
 
       Shard.Bridge.playNativeTrack(track, (startTime || 0) * 1000, autoplay, st.playback.shuffle);
       emit('state', { ...snap });
