@@ -36,6 +36,8 @@ public class ShardDownloadService extends Service {
     public static final String ACTION_TOGGLE_PAUSE = "com.shard.app.DL_TOGGLE_PAUSE";
     public static final String ACTION_CANCEL = "com.shard.app.DL_CANCEL";
 
+    private static final int MAX_ATTEMPTS = 3;
+
     public interface Listener {
         void onDownloadStateChanged(String snapshotJson);
         void onTrackDownloaded(String trackJson);
@@ -46,6 +48,7 @@ public class ShardDownloadService extends Service {
         final String title;
         final String artist;
         final int duration;
+        int attempts = 0;
 
         QueueItem(String remoteId, String title, String artist, int duration) {
             this.remoteId = remoteId;
@@ -91,7 +94,9 @@ public class ShardDownloadService extends Service {
                 o.put("isVisible", pending > 0 || running || !note.isEmpty());
                 o.put("running", running);
                 o.put("paused", paused);
-                o.put("activeTitle", activeItem != null ? activeItem.title : "");
+                o.put("activeTitle", activeItem != null
+                        ? (activeItem.attempts > 0 ? ("Повтор: " + activeItem.title) : activeItem.title)
+                        : "");
                 o.put("activeId", activeItem != null ? activeItem.remoteId : "");
                 o.put("done", done);
                 o.put("total", total);
@@ -137,8 +142,7 @@ public class ShardDownloadService extends Service {
 
         if (ACTION_ENQUEUE.equals(action)) {
             startForegroundSafe();
-            String json = intent.getStringExtra("items");
-            enqueueFromJson(json);
+            enqueueFromJson(intent.getStringExtra("items"));
             ensureWorkerRunning();
         } else if (ACTION_TOGGLE_PAUSE.equals(action)) {
             boolean resume = false;
@@ -232,6 +236,21 @@ public class ShardDownloadService extends Service {
         worker.execute(this::runLoop);
     }
 
+    private boolean sleepCancellable(long totalMs, int myGen) {
+        long end = System.currentTimeMillis() + totalMs;
+        while (System.currentTimeMillis() < end) {
+            if (gen.get() != myGen || paused) return false;
+            long left = end - System.currentTimeMillis();
+            try {
+                Thread.sleep(Math.min(150L, Math.max(1L, left)));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return gen.get() == myGen && !paused;
+    }
+
     private void runLoop() {
         try {
             while (true) {
@@ -253,6 +272,7 @@ public class ShardDownloadService extends Service {
                 updateNotification(true);
                 notifyState();
 
+                long nextDelayMs = 1200L;
                 try {
                     JSONObject trackJson = ShardYtEngine.getInstance().downloadAndPublish(
                             getApplicationContext(),
@@ -260,6 +280,7 @@ public class ShardDownloadService extends Service {
                             item.title,
                             item.artist,
                             item.duration,
+                            item.attempts > 0,
                             () -> gen.get() != myGen,
                             activeCall
                     );
@@ -272,11 +293,22 @@ public class ShardDownloadService extends Service {
                     if (l != null) l.onTrackDownloaded(trackJson.toString());
                 } catch (Exception e) {
                     String msg = ShardYtEngine.safeMsg(e);
+                    ShardYtEngine.getInstance().resetConnections();
+                    ShardYtEngine.getInstance().evictStreamCache(item.remoteId);
+
                     synchronized (LOCK) {
-                        queuedIds.remove(item.remoteId);
-                        if (!"CANCELLED".equals(msg) && gen.get() == myGen) {
+                        if ("CANCELLED".equals(msg) || gen.get() != myGen) {
+                            queuedIds.remove(item.remoteId);
+                            nextDelayMs = 0L;
+                        } else if (item.attempts + 1 < MAX_ATTEMPTS) {
+                            item.attempts++;
+                            queue.addLast(item);
+                            nextDelayMs = item.attempts == 1 ? 2500L : 4500L;
+                        } else {
+                            queuedIds.remove(item.remoteId);
                             failed++;
                             lastError = msg;
+                            nextDelayMs = 1500L;
                         }
                     }
                 } finally {
@@ -286,11 +318,15 @@ public class ShardDownloadService extends Service {
                     notifyState();
                 }
 
-                try {
-                    Thread.sleep(300);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
+                if (nextDelayMs > 0) {
+                    boolean hasMore;
+                    synchronized (LOCK) {
+                        hasMore = !queue.isEmpty();
+                    }
+                    if (hasMore && !sleepCancellable(nextDelayMs, myGen)) {
+                        if (paused) continue;
+                        break;
+                    }
                 }
             }
         } finally {
@@ -406,6 +442,7 @@ public class ShardDownloadService extends Service {
         int curTotal;
         boolean isPaused;
         String titleText;
+        String sub;
         synchronized (LOCK) {
             curDone = done;
             curTotal = Math.max(total, 1);
@@ -414,8 +451,10 @@ public class ShardDownloadService extends Service {
             titleText = isPaused
                     ? ("Загрузка на паузе (" + curDone + "/" + curTotal + ")")
                     : ("Загрузка " + step + "/" + curTotal);
+            sub = activeItem != null
+                    ? (activeItem.attempts > 0 ? ("Повтор: " + activeItem.title) : activeItem.title)
+                    : "music/shard";
         }
-        String sub = activeItem != null ? activeItem.title : "music/shard";
 
         Intent openApp = new Intent(this, MainActivity.class)
                 .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
