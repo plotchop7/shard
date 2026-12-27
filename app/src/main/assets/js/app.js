@@ -16,7 +16,7 @@
   ];
 
   const SOURCE_ORDER = ['ytm', 'yt', 'local'];
-  const SOURCE_LABEL = { ytm: 'YTM', yt: 'YT', local: 'ЛОК' };
+  const SOURCE_LABEL = { ytm: 'ytm', yt: 'yt', local: 'loc' };
   const SOURCE_PLACEHOLDER = {
     ytm: 'Поиск в YouTube Music...',
     yt: 'Поиск в YouTube...',
