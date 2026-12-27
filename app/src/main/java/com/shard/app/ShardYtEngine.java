@@ -176,6 +176,13 @@ public final class ShardYtEngine {
         initialized = true;
     }
 
+    public void resetConnections() {
+        try {
+            httpClient.connectionPool().evictAll();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static final class OkHttpNewPipeDownloader extends Downloader {
         private final OkHttpClient client;
 
@@ -191,7 +198,10 @@ public final class ShardYtEngine {
             if (reqHeaders != null) {
                 for (Map.Entry<String, List<String>> entry : reqHeaders.entrySet()) {
                     String name = entry.getKey();
-                    if (name == null || name.equalsIgnoreCase("Accept-Encoding")) continue;
+                    if (name == null || name.equalsIgnoreCase("Accept-Encoding")
+                            || name.equalsIgnoreCase("Connection")) {
+                        continue;
+                    }
                     List<String> values = entry.getValue();
                     if (values == null || values.isEmpty()) continue;
                     if (name.equalsIgnoreCase("User-Agent")) hasUa = true;
@@ -200,6 +210,8 @@ public final class ShardYtEngine {
                 }
             }
             if (!hasUa) builder.header("User-Agent", USER_AGENT);
+            // Не переиспользуем старые keep-alive сокеты для метаданных YouTube — на VPN они часто протухают
+            builder.header("Connection", "close");
 
             String method = request.httpMethod();
             byte[] data = request.dataToSend();
@@ -774,7 +786,6 @@ public final class ShardYtEngine {
                                 if (cl > 0) expectedChunk = cl;
                             }
 
-                            // Сначала полностью выгружаем чанк в память — на диск попадают только целые байты
                             ByteArrayOutputStream mem = new ByteArrayOutputStream(
                                     expectedChunk > 0 && expectedChunk <= CHUNK_SIZE + 65536
                                             ? (int) expectedChunk : CHUNK_SIZE
@@ -805,10 +816,7 @@ public final class ShardYtEngine {
                             offset += got;
                             chunkWritten = true;
                         } else {
-                            // Сервер вернул 200 OK целиком
-                            if (offset > 0) {
-                                throw new IOException("Сервер сбросил Range");
-                            }
+                            if (offset > 0) throw new IOException("Сервер сбросил Range");
                             long expectedTotal = resp.body().contentLength();
                             long readTotal = 0;
                             try (InputStream is = resp.body().byteStream()) {
@@ -838,10 +846,7 @@ public final class ShardYtEngine {
                                 || e.getMessage().contains("HTTP 410"))) {
                             throw e;
                         }
-                        // Если был 200 OK и он оборвался, нужно пересоздать файл с нуля
-                        if (offset == 0 && targetFile.length() > 0) {
-                            throw e;
-                        }
+                        if (offset == 0 && targetFile.length() > 0) throw e;
                         lastErr = e;
                     } finally {
                         activeCall.compareAndSet(call, null);
@@ -868,9 +873,7 @@ public final class ShardYtEngine {
             for (int i = 0; i < extractor.getTrackCount(); i++) {
                 android.media.MediaFormat fmt = extractor.getTrackFormat(i);
                 String mime = fmt.getString(android.media.MediaFormat.KEY_MIME);
-                if (mime != null && mime.startsWith("audio/")) {
-                    return true;
-                }
+                if (mime != null && mime.startsWith("audio/")) return true;
             }
             return false;
         } catch (Exception e) {
@@ -1007,6 +1010,7 @@ public final class ShardYtEngine {
             String reqTitle,
             String reqArtist,
             int reqDuration,
+            boolean forceFresh,
             CancelCheck cancelCheck,
             AtomicReference<Call> activeCall
     ) throws Exception {
@@ -1016,7 +1020,7 @@ public final class ShardYtEngine {
         File muxFile = new File(workDir, videoId + ".mux");
 
         try {
-            ResolvedStreamInfo info = resolveAudioInfo(videoId, false);
+            ResolvedStreamInfo info = resolveAudioInfo(videoId, forceFresh);
             if (cancelCheck.isCancelled()) throw new IOException("CANCELLED");
 
             String title = (reqTitle != null && !reqTitle.trim().isEmpty()) ? reqTitle.trim() : info.title;
